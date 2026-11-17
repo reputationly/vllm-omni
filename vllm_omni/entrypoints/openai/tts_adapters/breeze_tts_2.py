@@ -38,6 +38,7 @@ class BreezeTTS2Adapter(ARTTSAdapter):
     # with a container-restricted codec has to fill in, and stating it keeps this
     # model honest about what its product surface is.
     supported_response_formats = frozenset({"wav", "pcm", "mp3", "flac", "opus"})
+    reports_length_truncation = True
 
     def __init__(self, ctx: SpeechServingContext) -> None:
         super().__init__(ctx)

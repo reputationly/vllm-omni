@@ -33,6 +33,7 @@ class FishOmniAdapter(ARTTSAdapter):
     name = "fish_omni_tts"
     supported_output_sample_rates = frozenset({44100})
     supports_reference_codes = True
+    reports_length_truncation = True
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
