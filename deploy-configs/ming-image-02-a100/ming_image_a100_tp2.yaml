@@ -1,0 +1,58 @@
+# Ming-Image-0.2-Design，stage 1 DiT 开 TP=2（4 卡验证用）。
+#
+# 为什么是 TP=2 而不是 TP=4：
+#   Z-Image DiT 的 `n_heads=30`、`ffn_hidden_dim=10240`，`validate_zimage_tp_constraints`
+#   要求 tp 同时整除 n_heads 和 ffn_hidden_dim → 只允许 {1, 2}。
+#   tp=4 抛 "n_heads % tensor_parallel_size"，tp=3 抛 "ffn_hidden_dim % ..."。
+# 见 tests/diffusion/models/z_image/test_zimage_tp_constraints.py。
+#
+# stage 0 保持 TP=1：它一次只生成 1 个 token（engine_output_type: latent），
+# 是纯延迟敏感的 AR 单步，TP 只会多两次 all-reduce；而且 34 GB 权重刚好塞进 40 GB。
+#
+# 显存按 40 GB 卡配（stage 0 必须 0.95，上游 0.55 是给 80 GB 卡的）。
+# 编译关掉的原因见 ming_image_a100.yaml。
+pipeline: ming_image
+async_chunk: false
+
+trust_remote_code: false
+distributed_executor_backend: mp
+dtype: bfloat16
+enable_prefix_caching: false
+
+stages:
+  - stage_id: 0
+    enforce_eager: true
+    tensor_parallel_size: 1
+    devices: "0"
+    gpu_memory_utilization: 0.95
+    max_num_seqs: 1
+    output_connectors:
+      to_stage_1: shared_memory_connector
+    default_sampling_params:
+      max_tokens: 1
+      temperature: 0
+      seed: 42
+
+  - stage_id: 1
+    enforce_eager: false
+    diffusion_compile_granularity: none
+    diffusion_compile_dynamic: true
+    tensor_parallel_size: 2
+    devices: "1,2"
+    max_num_seqs: 1
+    input_connectors:
+      from_stage_0: shared_memory_connector
+    default_sampling_params:
+      seed: 42
+
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+
+edges:
+  - from: 0
+    to: 1
+    window_size: -1
+    max_inflight: 1
+
+platforms: {}

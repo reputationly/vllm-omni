@@ -737,6 +737,73 @@ class DiffusionCacheConfig:
         raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{item}'")
 
 
+_MING_MODEL_TYPES = frozenset(
+    {
+        "bailingmm_moe_v2_lite",
+        "ming_flash_omni",
+        "ming_flash_omni_thinker",
+    }
+)
+
+# Ming-flash-omni-2.0 and the Ming-Image Design/Layer releases publish the SAME
+# ``model_type`` (``bailingmm_moe_v2_lite``) and the same
+# ``architectures`` entry, so the root ``config.json`` cannot tell them apart.
+# They still need different diffusion pipelines, and the distinction is not
+# cosmetic:
+#   Ming-flash-omni-2.0         -> MingImagePipeline
+#                                  thinker hidden 4096, DiT out_channels 384
+#   Ming-Image-*-Design[-Layer] -> MingImageDiffusionPipeline / ...Layered...
+#                                  thinker hidden 2048, RGBA DiT out_channels 64
+# Wiring the flash-omni pipeline to a Design checkpoint makes ``proj_in`` come
+# out as (1536, 4096) against a (1536, 2048) checkpoint and the DiT final layer
+# ask for 384 channels against 64 — i.e. it fails to load at all.
+#
+# ``mlp/config.json`` is the discriminator: only the Design/Layer releases ship
+# the learnable-image-query + direct-VLM condition contract that
+# ``MingImageConditioning`` consumes.
+_MING_IMAGE_DIFFUSION_CLASSES = frozenset(
+    {
+        "MingImageDiffusionPipeline",
+        "MingImageLayeredDiffusionPipeline",
+    }
+)
+
+_MING_IMAGE_MLP_MARKERS = (
+    "use_vlm_directvlm_condition",
+    "use_learnable_token_condition",
+    "selected_hidden_states_layers",
+    "diffusion_inner_dim",
+)
+
+
+def _resolve_ming_pipeline_class(model: str | None, revision: str | None) -> str | None:
+    """Pick the Ming image-generation pipeline class for ``model``.
+
+    Callers only reach this for checkpoints already identified as Ming, so a
+    ``None`` return means the checkpoint layout could not be classified and the
+    caller's historical default still applies.
+    """
+    from vllm.transformers_utils.config import get_hf_file_to_dict
+
+    try:
+        mlp_cfg = get_hf_file_to_dict("mlp/config.json", model, revision=revision)
+    except Exception:
+        return None
+    if not isinstance(mlp_cfg, dict):
+        return None
+    if not all(marker in mlp_cfg for marker in _MING_IMAGE_MLP_MARKERS):
+        # Ming-flash-omni imagegen: no direct-VLM / learnable-query contract.
+        return "MingImagePipeline"
+
+    layered = False
+    try:
+        tf_cfg = get_hf_file_to_dict("transformer/config.json", model, revision=revision) or {}
+        layered = tf_cfg.get("alignment_padding_mode") == "learned" and bool(tf_cfg.get("multi_frame_output"))
+    except Exception:
+        pass
+    return "MingImageLayeredDiffusionPipeline" if layered else "MingImageDiffusionPipeline"
+
+
 def resolve_model_class_name(
     model: str | None,
     diffusion_load_format: str = "default",
@@ -795,12 +862,8 @@ def resolve_model_class_name(
         return "LancePipeline"
     if model_type == "neo_chat":
         return "SenseNovaU1Pipeline"
-    if "BailingMM2NativeForConditionalGeneration" in architectures or model_type in (
-        "bailingmm_moe_v2_lite",
-        "ming_flash_omni",
-        "ming_flash_omni_thinker",
-    ):
-        return "MingImagePipeline"
+    if "BailingMM2NativeForConditionalGeneration" in architectures or model_type in _MING_MODEL_TYPES:
+        return _resolve_ming_pipeline_class(model, revision) or "MingImagePipeline"
     if model_type == "nextstep":
         return "NextStep11Pipeline"
     if model_type == "s2v":
@@ -1939,16 +2002,27 @@ class OmniDiffusionConfig:
                     self.model_class_name = "SenseNovaU1Pipeline"
                     self.tf_model_config = TransformerConfig()
                     self.update_multimodal_support()
-                elif "BailingMM2NativeForConditionalGeneration" in architectures or model_type in (
-                    "bailingmm_moe_v2_lite",
-                    "ming_flash_omni",
-                    "ming_flash_omni_thinker",
-                ):
-                    # Ming-flash-omni-2.0 — imagegen stage uses the custom
-                    # ``MingImagePipeline`` (ZImage DiT + Qwen2 connector). See
-                    # vllm_omni/diffusion/models/ming_flash_omni/pipeline_ming_imagegen.py.
-                    self.model_class_name = "MingImagePipeline"
-                    self.tf_model_config = TransformerConfig()
+                elif "BailingMM2NativeForConditionalGeneration" in architectures or model_type in _MING_MODEL_TYPES:
+                    # The Ming family splits into two incompatible image pipelines
+                    # under one HF ``model_type``; see
+                    # ``_resolve_ming_pipeline_class`` for the discriminator.
+                    # An explicit selection (deploy topology / CLI) wins, matching
+                    # the neighbouring nextstep/s2v branches.
+                    if self.model_class_name is None:
+                        self.model_class_name = (
+                            _resolve_ming_pipeline_class(self.model, self.revision) or "MingImagePipeline"
+                        )
+                    if self.model_class_name in _MING_IMAGE_DIFFUSION_CLASSES:
+                        # MingImageDiffusionPipeline validates the checkpoint variant
+                        # against the vendor transformer/config.json (_class_name,
+                        # alignment_padding_mode, multi_frame_output), so this stage
+                        # must see the real component config rather than a blank one.
+                        if not self._load_component_transformer_config():
+                            self.set_tf_model_config(TransformerConfig())
+                    else:
+                        # Ming-flash-omni's imagegen pipeline builds its DiT from its
+                        # own defaults.
+                        self.tf_model_config = TransformerConfig()
                     self.update_multimodal_support()
                 elif model_type == "nextstep":
                     if self.model_class_name is None:

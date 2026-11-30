@@ -204,17 +204,31 @@ class MingImageDiffusionPipeline(ZImagePipeline):
     def setup_compile(self) -> None:
         # Keep request preparation, scheduling, and VAE work eager,
         # while capturing repeated DiT blocks for CUDAGraph Trees replay.
-        if self.od_config.diffusion_compile_granularity != "regional":
-            logger.warning(
-                "Ming-Image CUDA Graph uses regional DiT compilation; diffusion_compile_granularity=%r is ignored.",
-                self.od_config.diffusion_compile_granularity,
-            )
-        self.transformer = regionally_compile(
-            self.transformer,
-            mode="reduce-overhead",
-            fullgraph=True,
-            dynamic=self.od_config.diffusion_compile_dynamic,
-        )
+        granularity = self.od_config.diffusion_compile_granularity
+        if granularity == "none":
+            # Honour the same opt-out the generic diffusion runner implements.
+            # Regional compilation is ``fullgraph=True``, so a single
+            # untraceable op (e.g. a flash-attn varlen ctypes ``_FuncPtr`` in
+            # some vLLM builds) is a hard failure rather than a graph break —
+            # being able to turn compilation off is what keeps those builds
+            # usable.
+            logger.info("Ming-Image: torch.compile disabled (granularity 'none'); running the DiT eagerly.")
+            self._uses_cudagraph_trees = False
+            return
+        compile_kwargs: dict[str, Any] = {
+            "mode": "reduce-overhead",
+            "fullgraph": True,
+            "dynamic": self.od_config.diffusion_compile_dynamic,
+        }
+        if granularity == "full":
+            self.transformer.compile(**compile_kwargs)
+        else:
+            if granularity != "regional":
+                logger.warning(
+                    "Ming-Image CUDA Graph uses regional DiT compilation; diffusion_compile_granularity=%r is ignored.",
+                    granularity,
+                )
+            self.transformer = regionally_compile(self.transformer, **compile_kwargs)
         self._uses_cudagraph_trees = True
 
     def encode_prompt(self, *args, **kwargs):

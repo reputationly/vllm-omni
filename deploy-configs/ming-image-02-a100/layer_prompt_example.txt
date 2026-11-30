@@ -1,0 +1,75 @@
+可以照抄的层分解提示词模板（Ming-Image-0.1-Design-Layer）
+================================================================
+
+依据官方样例 assets/layer_samples/card_making_prompt.txt 归出来的硬约束：
+
+1) 层序必须「前景 → 背景」。最上层是 Layer 1，最后一层是纯色背景。
+   写反了（背景在前）会导致中间层不透明 —— 实测枝叶层 0% → 94.3% 透明的差别。
+2) 不要在提示词里写 "transparent" / "alpha = 0"。透明是模型按层的角色自己推的，
+   显式写反而容易诱发出填色背景。
+3) 头部格式照抄，别改写：
+       Decompose this image into N layers with the following specifications:
+       <空行>
+       Number of layers: N
+       Layer 1: ...
+       Layer N: ...
+4) 「Number of layers」和请求里的 extra_body.num_layers 要对上；
+   引擎按 num_layers + 1 出帧（1 张合成图 + N 层）。
+5) 每层描述写「画面上有什么、什么字、什么位置」，像在跟设计师交代，不要写抽象风格。
+
+参考参数：1024×1024、num_inference_steps=12、guidance_scale=2.0、BF16。
+
+
+--------------------------------------------------------------------
+模板
+--------------------------------------------------------------------
+
+Decompose this image into {N} layers with the following specifications:
+
+Number of layers: {N}
+Layer 1: {最上层，例如：所有文字 - 大标题 "XXX"、副标题 "YYY"、以及底部那条细横线。}
+Layer 2: {中间层，例如：画面中央的那枝桉树叶插画。}
+Layer 3: {更靠下的层，逐层往后推}
+...
+Layer {N}: {最后一层，纯色背景，例如：整幅画布铺满的米白纸张底色。}
+
+
+--------------------------------------------------------------------
+实测可用的完整例子（3 层，输入 = 一张米白背景 + 桉树枝 + 标题的海报）
+--------------------------------------------------------------------
+
+Decompose this image into 3 layers with the following specifications:
+
+Number of layers: 3
+Layer 1: All typography - the large serif headline "BOTANICAL STUDIES", the small spaced-out subhead "Volume One" repeated twice beneath it, and the thin horizontal rule near the bottom.
+Layer 2: The single pressed eucalyptus sprig in the center, with its leaves and stem.
+Layer 3: Solid cream paper background filling the whole canvas.
+
+实测结果（1024²、12 步、CFG 2.0、seed 42、42.8s）：
+  合成图     不透明
+  Layer 1    98.2% 像素 alpha=0
+  Layer 2    94.3% 像素 alpha=0
+  Layer 3    不透明（背景）
+  三层按 alpha 自底向上叠回：与合成图平均绝对误差 1.21/255，alpha 误差 0.00
+  —— 误差要是几十，说明层序或层数写错了。
+
+
+--------------------------------------------------------------------
+请求示例
+--------------------------------------------------------------------
+
+curl -s http://127.0.0.1:8091/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "/nfs-models/wuhanjisuan894/models/Ming-Image-0.1-Design-Layer",
+    "messages": [{"role":"user","content":[
+      {"type":"image_url","image_url":{"url":"data:image/png;base64,<BASE64>"}},
+      {"type":"text","text":"<上面的提示词>"}
+    ]}],
+    "modalities": ["image"],
+    "extra_body": {"num_layers": 3, "height": 1024, "width": 1024,
+                   "num_inference_steps": 12, "guidance_scale": 2.0, "seed": 42}
+  }'
+
+返回 choices[0].message.content 是一个数组：第 0 个是合成图，后面依次是 Layer 1..N，
+每张都是 4 通道 RGBA PNG。

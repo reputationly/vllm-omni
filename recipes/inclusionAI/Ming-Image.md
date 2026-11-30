@@ -1,11 +1,11 @@
-# Ming-Image 0.1 Design
+# Ming-Image Design
 
 > Text-to-image, image editing, and layer decomposition.
 
 ## Summary
 
 - Vendor: inclusionAI
-- Models: `inclusionAI/Ming-Image-0.1-Design` and `inclusionAI/Ming-Image-0.1-Design-Layer`
+- Models: `inclusionAI/Ming-Image-0.2-Design`, `inclusionAI/Ming-Image-0.1-Design`, and `inclusionAI/Ming-Image-0.1-Design-Layer`
 - Runtime: vLLM-Omni two-stage online serving
 - API: OpenAI-compatible chat completions
 
@@ -18,6 +18,25 @@ The query-token checkpoint is in the root sibling `mlp/` directory, so remote st
 Stage 1 projects those conditions through the checkpoint connector and runs a 30-layer Z-Image DiT with a Qwen-Image RGBA VAE.
 
 For Design-Layer, the first returned image is the reconstructed composite and the remaining images are the requested layers.
+
+## Checkpoint variants
+
+`Ming-Image-0.2-Design` is an architecture-compatible successor to
+`Ming-Image-0.1-Design`: all three weight sub-repositories (`mllm/`,
+`transformer/`, `connector/`) have identical tensor names, shard assignment,
+shapes, and byte counts, and every `config.json` is byte-identical. Only the
+trained tensors, the model card, and `assets/` differ, so 0.2 needs no extra
+integration work beyond the checkpoint path.
+
+Beware that these Design checkpoints share their HF `model_type`
+(`bailingmm_moe_v2_lite`) and `architectures` entry with Ming-flash-omni-2.0,
+which uses a different image pipeline (thinker hidden 4096, DiT
+`out_channels=384`). vLLM-Omni distinguishes them by reading `mlp/config.json`,
+which only the Design/Layer releases ship with the direct-VLM and
+learnable-query contract. Pointing the flash-omni pipeline at a Design
+checkpoint fails to load: `proj_in` comes out `(1536, 4096)` against a
+`(1536, 2048)` checkpoint, and the DiT final layer asks for 384 channels
+against 64.
 
 ## CUDA
 
@@ -33,11 +52,43 @@ For Design-Layer, the first returned image is the reconstructed composite and th
 ### Commands
 
 ```bash
-MODEL=inclusionAI/Ming-Image-0.1-Design
+MODEL=inclusionAI/Ming-Image-0.2-Design
 vllm serve "$MODEL" --omni --deploy-config vllm_omni/deploy/ming_image.yaml --port 8091
 ```
 
 For layer decomposition, set `MODEL` to `inclusionAI/Ming-Image-0.1-Design-Layer`.
+
+### 2x A100-40GB
+
+The two stages split the checkpoint cleanly enough for 40 GiB cards, but the
+shipped `gpu_memory_utilization: 0.55` on stage 0 assumes an 80 GiB device and
+must be raised:
+
+```yaml
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.95   # 0.55 only fits an 80 GiB card
+```
+
+Measured on 2x A100-PCIE-40GB (bfloat16, 12 steps, CFG 1.0, seed 42, this
+exact command):
+
+| Resolution | Latency | Peak stage-0 | Peak stage-1 |
+| --- | --- | --- | --- |
+| 1024x1024 (warm) | 4.8 s | 38.0 GiB | 16.9 GiB |
+| 2048x2048 (official default) | 30.4 s | 38.0 GiB | 36.5 GiB |
+
+Stage 0 sits at ~38 of 40 GiB purely from the 34 GB `mllm/` weights, so there is
+no headroom left for more resident sequences; keep `max_num_seqs: 1`. Stage 1
+has room at 1024 but is close to the limit at 2048.
+
+`diffusion_compile_granularity: none` is required on some builds: the shipped
+setting is `regional`, which compiles with `fullgraph=True`, and a single
+untraceable op is then a hard failure rather than a graph break. With vLLM
+0.33.0 the flash-attn varlen path trips Dynamo
+(`Unsupported: call to a callable object with no traceable __call__` on a
+`ctypes` `_FuncPtr`). Turning compilation off costs throughput but keeps the
+model usable; retest `regional` after moving to a matched vLLM build.
 
 ## Text-to-image
 
@@ -47,7 +98,7 @@ Note that a prompt refiner is expected to describe the prompts with details; we 
 curl -s http://127.0.0.1:8091/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "inclusionAI/Ming-Image-0.1-Design",
+    "model": "inclusionAI/Ming-Image-0.2-Design",
     "messages": [{"role": "user", "content": "A clean editorial botanical poster"}],
     "modalities": ["image"],
     "extra_body": {
@@ -64,7 +115,7 @@ curl -s http://127.0.0.1:8091/v1/chat/completions \
 Pass one input image and an editing instruction:
 
 ```bash
-MODEL=inclusionAI/Ming-Image-0.1-Design
+MODEL=inclusionAI/Ming-Image-0.2-Design
 INPUT_IMAGE=/path/to/input.png
 
 jq -n \

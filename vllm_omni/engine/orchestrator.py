@@ -2027,6 +2027,30 @@ class OrchestratorBase:
                 f"Request contains a value that cannot be serialized: {e}",
             )
             return False
+        except Exception as e:
+            # Catch-all so that one bad request can never take the whole
+            # deployment down. Without it, any exception a stage-input bridge
+            # raises outside the taxonomy above (e.g. a plain ValueError from an
+            # inter-stage validator) escaped into the orchestrator task group,
+            # which logs "Fatal error in orchestrator tasks", shuts down every
+            # client and exits the container: observed with Ming-Image's
+            # image-query-suffix check on a /v1/images/generations request.
+            # Failing just this request is strictly better than losing the
+            # server, and the traceback is preserved in the log for triage.
+            logger.exception(
+                "[Orchestrator] Unexpected error during %s for req=%s on stage-%s; failing this request only",
+                operation,
+                req_id,
+                stage_id,
+            )
+            await self._fail_request_client_error(
+                req_id,
+                stage_id,
+                f"{type(e).__name__} while preparing the request for stage {stage_id}: {e}",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+                error_type=type(e).__name__,
+            )
+            return False
 
     # ---- Shared helpers ----
 

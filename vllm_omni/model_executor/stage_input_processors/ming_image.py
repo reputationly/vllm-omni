@@ -26,13 +26,23 @@ def _output_payload(source_output: Any) -> tuple[list[int], dict[str, torch.Tens
 
 
 def _validate_query_suffix(prompt_ids: list[int]) -> tuple[int, int]:
+    # OmniClientError, not ValueError: a prompt that never went through the
+    # model's image-generation processor is a request-shaping problem, so the
+    # orchestrator should fail this one request with 400 (it only does that for
+    # OmniClientError and friends; a bare ValueError used to escape the dispatch
+    # guard and take the whole server down).
     expected = _NUM_QUERY_TOKENS + 2
     if len(prompt_ids) < expected:
-        raise ValueError("Ming-Image prompt is shorter than its image-query suffix.")
+        raise OmniClientError(
+            "Ming-Image requires an image-generation prompt carrying its image-query suffix, "
+            f"but the prompt is only {len(prompt_ids)} tokens (need at least {expected})."
+        )
     start = len(prompt_ids) - _NUM_QUERY_TOKENS - 1
     end = len(prompt_ids) - 1
     if prompt_ids[end] != _IMAGE_END_TOKEN_ID or any(token != _IMAGE_PATCH_TOKEN_ID for token in prompt_ids[start:end]):
-        raise ValueError("Ming-Image query suffix must end with 256 image-patch tokens and an image-end token.")
+        raise OmniClientError(
+            "Ming-Image image-query suffix must end with 256 image-patch tokens and an image-end token."
+        )
     return start, end
 
 
@@ -87,6 +97,12 @@ def thinker2image(
     if isinstance(negative_prompt, str) and negative_prompt.strip():
         raise OmniClientError("Ming-Image uses zero negative conditioning and does not accept negative_prompt.")
 
+    # Deliberately NOT falling back to ``sampling_params.layers``: that field
+    # defaults to 4 for every request, so reading it would make a plain
+    # text-to-image request ask for 4 frames ("Ming-Image Design supports
+    # exactly one output frame"). Layer decomposition is driven by the
+    # Ming-Image-specific ``extra_body.num_layers``, which the chat route and
+    # ling_ui_adapter.py both set.
     num_layers = extra_args.get("num_layers", 1)
     if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
         raise OmniClientError(f"num_layers must be a positive integer, got {num_layers!r}.")

@@ -1,0 +1,81 @@
+# 推荐常驻档（对外 2048×2048）
+#
+# 组成：stage0 TP2(dev 0,1) + stage1 Ulysses SP2(dev 2,3) + **默认 12 步 + 不开 TeaCache + 关 VAE tiling**
+#
+# 为什么去掉 TeaCache（§25 四因子实验）：
+#   · 8 步单用 / 12 步无 TC / 12 步+TC 都干净；但 **8 步 + TC 会产生文字与柱体的重影**
+#   · 更要命的是 **TC 在 12 步下也会让手部多指/出现悬空指甲**（解剖错误）
+#   · TC 只省约 20%，换这两类缺陷不划算
+# 为什么关 tiling：2048² + SP2 显存够用，tiling 只在 4096² 是硬前提（省 ~10 GiB，代价 +16% 延迟）
+# 依据（报告 §22 / §21 / §19）：
+#   · stage1 必须用 SP，不能用 TP 叠 TeaCache —— TP+TC 会产生严重双影（§22.2 四路对照）
+#   · 8 步 + TC0.4 在 2048² 画质干净，32 例平均 15.3 s；单 prompt 13.7 s
+#   · 4096² 必须改回 12 步（8 步在 4K 会塌，§16.4），用 ming_image_a100_sp2_4k.yaml
+#   · 结构化内容（图表/UI/信息图）必须配 PE，否则柱高/坐标会错（§21.3）
+# Ming-Image-0.2-Design on the devm cluster (4×A100-PCIE-40GB, aarch64).
+#
+# 与 vllm_omni/deploy/ming_image.yaml 的唯一实质差异在 stage 0 的显存占比：
+#   上游默认 gpu_memory_utilization: 0.55 —— 按 80 GB 卡（44 GB）算的，
+#   而 stage 0 要背 mllm/ 的 34.0 GB AR 权重（BailingMoeV2 20 层 / 256 experts
+#   + Qwen2.5-VL 视觉塔），40 GB 卡上 0.55 只有 22.5 GB，**必然 OOM**。
+# 这里提到 0.95（≈38.9 GiB），给 31.8 GiB 权重留 7 GiB 给 KV/激活/CUDA context。
+#
+# stage 1 不动：transformer 12.31 + connector 6.17 + vae 0.25 ≈ 17.5 GiB，
+# 40 GB 卡上很宽松；保留上游的 regional 编译 + dynamic CUDA Graph Trees。
+pipeline: ming_image
+async_chunk: false
+
+trust_remote_code: false
+distributed_executor_backend: mp
+dtype: bfloat16
+enable_prefix_caching: false
+
+stages:
+  - stage_id: 0
+    enforce_eager: true
+    tensor_parallel_size: 2
+    devices: "0,1"
+    gpu_memory_utilization: 0.95
+    max_num_seqs: 1
+    output_connectors:
+      to_stage_1: shared_memory_connector
+    default_sampling_params:
+      max_tokens: 1
+      temperature: 0
+      seed: 42
+
+  - stage_id: 1
+    enforce_eager: false
+    # 上游默认 regional。这个镜像里的 vLLM 是 0.33.0，flash-attn varlen 那条
+    # 路径的可调用体是 ctypes `_FuncPtr`，dynamo 无法 trace，而 regional 用的是
+    # fullgraph=True —— 一个不可 trace 的 op 直接硬失败（不是 graph break）。
+    # 先用 none 验证功能；功能通过后再单独测 regional 是否可用。
+    diffusion_compile_granularity: none
+    vae_use_tiling: false
+    vae_use_slicing: false
+    diffusion_compile_dynamic: true
+    # stage1：TP1 + Ulysses 序列并行 2 路（序列切分，不是权重切分）
+    tensor_parallel_size: 1
+    devices: "2,3"
+    parallel_config:
+      ulysses_degree: 2
+    max_num_seqs: 1
+    input_connectors:
+      from_stage_0: shared_memory_connector
+    default_sampling_params:
+      seed: 42
+      # 默认 12 步（官方推荐）：8 步会让人物类出现「多头」（o03 实测），
+      # 公式/小字也更糊。批量预览时可临时传 num_inference_steps=8（14.3 s vs 19.5 s）。
+      num_inference_steps: 12
+
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+
+edges:
+  - from: 0
+    to: 1
+    window_size: -1
+    max_inflight: 1
+
+platforms: {}

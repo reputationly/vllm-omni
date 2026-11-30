@@ -2955,6 +2955,14 @@ async def edit_images(
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
         logger.debug(f"Generating {n} image(s) {size_str}")
 
+        # ``cot_output`` is initialised above; ``result`` is not bound by the
+        # multi-stage branch at all, which raised UnboundLocalError *after* the
+        # images had been generated, so every /v1/images/edits call on a
+        # multi-stage pipeline failed with "cannot access local variable
+        # 'result'" while burning the whole generation.
+        # ``_extract_usage(None)`` returns None, so a ``None`` default is safe.
+        result: Any | None = None
+
         if len(stage_configs) > 1:
             # Multi-stage pipeline (e.g. GLM-Image AR+Diffusion): route through
             # the chat handler so the AR stage gets correct max_tokens and

@@ -3442,6 +3442,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             mm_processor_kwargs["target_h"] = height
         if width is not None:
             mm_processor_kwargs["target_w"] = width
+        # Same contract as the chat image branch above: model-specific MM
+        # processors detect an image-generation request from this key and apply
+        # their own prompt rewrite (query-token expansion, placeholder
+        # injection). Omitting it here left Ming-Image's processor in plain
+        # text mode, so the AR stage never appended its 256 image-query tokens:
+        # /v1/images/generations failed with "prompt is shorter than its
+        # image-query suffix" and /v1/images/edits declared the ``img2img``
+        # modality with no data attached to it.
+        mm_processor_kwargs["modalities"] = list(modalities)
         if seed is not None and engine_prompt_data is not None:
             mm_processor_kwargs["vae_generator_seed"] = int(seed)
         if mm_processor_kwargs:
@@ -3453,6 +3462,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             engine_prompt_data["mask_image"] = mask_image
         if engine_prompt_data is not None:
             engine_prompt["multi_modal_data"] = engine_prompt_data
+            # Newer vLLM versions validate multi_modal_data against
+            # multi_modal_uuids, and the chat image branch above supplies those
+            # stable references. The multistage path omitted them, so
+            # /v1/images/edits failed with "multi_modal_data['img2img'] is empty
+            # but multi_modal_uuids['img2img'] is missing" even though the
+            # reference image had been decoded successfully.
+            engine_prompt["multi_modal_uuids"] = {
+                key: [f"{uuid.uuid4().hex}-{key}-{index}" for index in range(len(value))]
+                if isinstance(value, list)
+                else [f"{uuid.uuid4().hex}-{key}-0"]
+                for key, value in engine_prompt_data.items()
+            }
 
         comprehension_idx = self._find_comprehension_stage_index(stage_configs)
 

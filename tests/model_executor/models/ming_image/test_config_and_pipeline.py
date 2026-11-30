@@ -402,3 +402,121 @@ def test_mllm_reports_root_mlp_query_tokens_as_loaded(monkeypatch):
         "language_model.weight",
         "query_tokens_dict.16x16",
     }
+
+
+# ---------------------------------------------------------------------------
+# Pipeline class resolution.
+#
+# Ming-flash-omni-2.0 and the Ming-Image Design/Layer releases share one HF
+# ``model_type`` (``bailingmm_moe_v2_lite``) and one ``architectures`` entry, so
+# the root config cannot separate them. They need different diffusion pipelines
+# whose projector/DiT shapes are mutually incompatible, so misclassification is
+# a hard load failure rather than a quality regression.
+# ---------------------------------------------------------------------------
+
+
+def _fake_sketch_configs(files):
+    """Patch the HF config reader that ``_resolve_ming_pipeline_class`` uses."""
+
+    def _get(filename, model, revision=None):  # noqa: ARG001
+        return files.get(filename)
+
+    import vllm.transformers_utils.config as vllm_config
+
+    return _get, vllm_config
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    (
+        # Ming-Image-*-Design: ships the direct-VLM + learnable-query contract.
+        (
+            {
+                "mlp/config.json": {
+                    "use_identity_mlp": True,
+                    "use_vlm_directvlm_condition": True,
+                    "use_learnable_token_condition": True,
+                    "selected_hidden_states_layers": [5, 12, 20],
+                    "diffusion_c_input_dim": 2560,
+                    "diffusion_inner_dim": 3840,
+                    "img_gen_scales": [16],
+                },
+                "transformer/config.json": {
+                    "_class_name": "DiffusionTransformer",
+                    "alignment_padding_mode": "zero_masked",
+                    "multi_frame_output": False,
+                },
+            },
+            "MingImageDiffusionPipeline",
+        ),
+        # Ming-Image-0.1-Design-Layer: same contract, layered variant.
+        (
+            {
+                "mlp/config.json": {
+                    "use_identity_mlp": True,
+                    "use_vlm_directvlm_condition": True,
+                    "use_learnable_token_condition": True,
+                    "selected_hidden_states_layers": [5, 12, 20],
+                    "diffusion_c_input_dim": 2560,
+                    "diffusion_inner_dim": 3840,
+                    "img_gen_scales": [16],
+                },
+                "transformer/config.json": {
+                    "_class_name": "DiffusionTransformer",
+                    "alignment_padding_mode": "learned",
+                    "multi_frame_output": True,
+                },
+            },
+            "MingImageLayeredDiffusionPipeline",
+        ),
+        # Ming-flash-omni imagegen: no direct-VLM / learnable-query contract.
+        (
+            {
+                "mlp/config.json": {
+                    "use_identity_mlp": True,
+                    "diffusion_c_input_dim": 2560,
+                    "text_encoder_norm": True,
+                    "img_gen_scales": [16],
+                    "dit_type": "zimage",
+                },
+            },
+            "MingImagePipeline",
+        ),
+        # Unclassifiable layout: let the caller keep its historical default.
+        ({}, None),
+    ),
+)
+def test_resolve_ming_pipeline_class(monkeypatch, files, expected):
+    from vllm_omni.diffusion.data import _resolve_ming_pipeline_class
+
+    fake, vllm_config = _fake_sketch_configs(files)
+    monkeypatch.setattr(vllm_config, "get_hf_file_to_dict", fake)
+
+    assert _resolve_ming_pipeline_class("some/ming-checkpoint", None) == expected
+
+
+def test_resolve_model_class_name_routes_design_to_diffusion_pipeline(monkeypatch):
+    """``resolve_model_class_name`` must not report the flash-omni pipeline."""
+    from vllm_omni.diffusion.data import resolve_model_class_name
+
+    files = {
+        "config.json": {
+            "model_type": "bailingmm_moe_v2_lite",
+            "architectures": ["BailingMM2NativeForConditionalGeneration"],
+        },
+        "mlp/config.json": {
+            "use_vlm_directvlm_condition": True,
+            "use_learnable_token_condition": True,
+            "selected_hidden_states_layers": [5, 12, 20],
+            "diffusion_inner_dim": 3840,
+        },
+        "transformer/config.json": {
+            "_class_name": "DiffusionTransformer",
+            "alignment_padding_mode": "zero_masked",
+            "multi_frame_output": False,
+        },
+    }
+    fake, vllm_config = _fake_sketch_configs(files)
+    monkeypatch.setattr(vllm_config, "get_hf_file_to_dict", fake)
+
+    assert resolve_model_class_name("some/ming-design") == "MingImageDiffusionPipeline"
