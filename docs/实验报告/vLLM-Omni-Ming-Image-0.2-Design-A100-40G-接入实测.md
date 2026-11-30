@@ -1523,6 +1523,52 @@ a photograph of a whiteboard with the equation E = mc^2 written in black marker,
 **手部要单独拎出来：Ming 明显弱于 H3。** 人像类需求的正确结论是：
 **脸部 Ming 更好，手部 H3 更好，整体做人物主体建议 H3。**
 
+## 29. 层分解（Layer）对外协议定档
+
+### 29.1 接口
+
+层分解不是独立接口，是**同一两阶段管线换成 Layer 权重**。对外提供两层协议：
+
+**业务层（OpenAI 图像风格，`ling_ui_adapter.py`）**
+
+| 路由 | 方法 | 用途 |
+| --- | --- | --- |
+| `POST /v1/images/generations` | JSON | 文生图（Design 权重） |
+| `POST /v1/images/edits` | multipart（`image[]` + `prompt` + `num_layers` …） | 层分解（Layer 权重） |
+
+响应 `{"data": [{"b64_json": ...}, ...]}`，**长度 = 图层数 N**，每项一张 RGBA 透明 PNG。
+
+**引擎原生层（`POST /v1/chat/completions`）**
+
+`modalities: ["image"]` + `extra_body.num_layers`；`content` 返回数组，
+**第 1 项是合成图，之后 N 项是图层**。引擎原生接口不裁剪合成图，适配器负责 `drop_first`。
+
+### 29.2 层数由客户端决定
+
+优先级：prompt 里 `number of layers: N` > 请求参数 `num_layers` > 默认值
+（引擎 1、适配器 4）。底层 `_num_frames_per_prompt = num_layers + 1`，
+**一次前向出 N+1 帧**；透明通道来自 RGBA VAE，不是抠图。
+
+约束：Design（非 Layer）权重只支持 1 帧；Layer 任务 CFG **2.0**、12 步。
+
+### 29.3 版本现状：当前锁 0.1-Layer，0.2-Layer 待发布
+
+0.2 只出了 Design，官方 Layer 仍指向 `Ming-Image-0.1-Design-Layer`（65 GB）。
+所以层分解链路是「0.2-Design 出草稿 + 0.1-Layer 拆层」，需要两个模型实例。
+
+**代码里没有版本硬编码**：判定只看 `transformer/config.json` 的
+`alignment_padding_mode="learned"` + `multi_frame_output=true`
+（`vllm_omni/diffusion/data.py::_resolve_ming_pipeline_class`）。
+因此 0.2-Layer 契约不变时**无需改代码**，只换 yaml 里的 checkpoint 路径。
+0.2-Layer 落地后的检查清单（config 字段、mlp markers、帧数、重组误差、下载校验）
+写在 `deploy-configs/ming-image-02-a100/README.md` 的 Layer 章节。
+
+### 29.4 层数规划
+
+层数超过内容实际分组数时模型会硬拆（如把纯色背景拆两层），重组误差反而上升。
+应由 PE 先规划层结构再写进 prompt，而不是调用方随手传：纯海报 2–3 层、
+UI 稿 4–6 层、复杂信息图约 6 层。实测 3/4/6 层均通过，4 层重组误差 1.05–1.21/255。
+
 ## 7. 待办
 
 - [ ] 3.1 / 3.2 两个修复提 PR 到上游（当前只在本仓 + 运行环境里生效）。
@@ -1561,6 +1607,8 @@ a photograph of a whiteboard with the equation E = mc^2 written in black marker,
 - [x] run 04 两张问题图归因：o03 靠 12 步修好；t06 根因是用例 prompt 写了 ASCII caret（§26）。
 - [x] 12 步全量 32 例已跑（平均 19.5 s，比 8 步 +36%），存档为 run 05（§27）。
 - [x] 手指问题已定性：**模型能力缺陷**，8/12 步都错、换 seed 只换错法、写「五指」反向恶化（§28）。
+- [x] Layer 对外协议定档（§29）：OpenAI 图像风格 + chat 原生两层，层数由客户端决定。
+- [ ] **Ming-Image-0.2-Layer 发布后**：按 README 清单验证，契约不变时只换 checkpoint 路径。
 - [ ] 把用例集里所有 ASCII 记法（`^2` 等）改成 Unicode，再复跑 t06。
 - [ ] 补一个能检出「双影/多指」的自动检查（锐度指标测不出，§22.5）。
 - [ ] 官方透明背景固定前缀（§20.1）应回灌到层分解/抠图流程。

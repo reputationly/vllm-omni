@@ -346,6 +346,97 @@ SP 实现在共享 attention 层（`attention/layer.py`），模型侧不用改�
 
 另外：**Laplacian 锐度指标测不出双影**（四张都在 19.9–21.6），伪影必须人眼看图。
 
+## Layer（层分解）方案：接口、层数、返回形状
+
+层分解不是另一个接口，而是**同一个两阶段管线换成 Layer 权重**。判定完全来自
+`transformer/config.json`：
+
+| 字段组合 | 判定 | 输出帧数 |
+| --- | --- | --- |
+| `alignment_padding_mode="learned"` + `multi_frame_output=true` | `MingImageLayeredDiffusionPipeline` | `num_layers + 1` |
+| `alignment_padding_mode="zero_masked"` + `multi_frame_output=false` | `MingImageDiffusionPipeline` | 固定 1 |
+
+两个字段都不匹配时 pipeline 直接报错并打印实际值，不会静默降级。
+
+### 接口协议（两层）
+
+**A. 业务对接层（OpenAI 图像风格，推荐）** —— `ling_ui_adapter.py`
+
+| 路由 | 方法 | 用途 |
+| --- | --- | --- |
+| `POST /v1/images/generations` | JSON | 文生图（Design 权重） |
+| `POST /v1/images/edits` | multipart：`model, prompt, size, image[], n, num_layers, num_inference_steps, seed` | 层分解（Layer 权重） |
+
+响应 `{"data": [{"b64_json": "..."}, ...]}`，**数组长度 = 图层数 N**，每项一张 RGBA 透明 PNG。
+
+**B. 引擎原生层** —— `POST /v1/chat/completions`
+
+```text
+modalities: ["image"]
+extra_body: {height, width, num_inference_steps, guidance_scale, seed, num_layers, image}
+```
+
+`choices[0].message.content` 是**数组**，每项 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。
+**顺序：第 1 项是重构出的合成图，之后 N 项才是图层。**
+
+### 图层数量谁决定
+
+客户端。三个来源，优先级从高到低：
+
+1. prompt 里声明 `number of layers: 6`（适配器用正则优先采用，这是官方 skill 的约定）
+2. 请求参数 `num_layers`
+3. 默认值：引擎 `extra_args.get("num_layers", 1)`；适配器 `int(layers or 4)`
+
+底层就一句 `self._num_frames_per_prompt = num_layers + 1` —— **一次前向出 N+1 帧**，
+不是调 N 次。透明通道来自 RGBA VAE（`input_channels=4`），不是后期抠图。
+
+⚠️ 两个约束：
+
+- **Design（非 Layer）权重只支持 1 帧**，传 `num_layers != 1` 会报
+  `Ming-Image Design supports exactly one output frame.`
+- Layer 任务用 **CFG 2.0**（t2i 是 1.0）、12 步；这两个值别混用。
+
+### 为什么适配器会丢掉第一张
+
+`ling-ui-design` 的 `decompose_layers.py` 把返回的全部图片当图层，并校验
+`len == args.layers`；多出合成图会让 Layer 1 变成合成图，text/image/container/background
+**角色整体错位**。所以适配器 `drop_first=True` 去掉第 0 帧（见文件内注释）。
+引擎原生接口不做这个裁剪，合成图会一起返回。
+
+### 版本现状：**当前锁定 0.1-Layer，0.2-Layer 待发布**
+
+Ming-Image-0.2 只有 Design 版，官方 Layer 仍指向 `Ming-Image-0.1-Design-Layer`（65 GB）。
+所以层分解链路目前是「**0.2-Design 出草稿 + 0.1-Layer 拆层**」，需要两个模型实例。
+
+**好消息：代码里没有版本硬编码**，Layer 判定只看上面那两个 config 字段。所以 0.2-Layer
+发布后，只要契约不变，**不需要改 `vllm_omni/` 的代码**，改 yaml 里的 checkpoint 路径即可。
+
+0.2-Layer 落地时的检查清单：
+
+1. `transformer/config.json` 仍是 `alignment_padding_mode="learned"` + `multi_frame_output=true`
+   —— 判定就靠这两个字段，变了就要动分类器
+   （`vllm_omni/diffusion/data.py` 的 `_resolve_ming_pipeline_class`）。
+2. `mlp/config.json` 仍含 4 个 marker（`use_vlm_directvlm_condition`、
+   `use_learnable_token_condition`、`selected_hidden_states_layers`、`diffusion_inner_dim`）
+   —— 否则会被误判回 flash-omni 分支，加载时报 `proj_in` 形状不匹配。
+3. 起实例后日志应出现 `MingImageLayeredDiffusionPipeline`；传 `num_layers=4` 应拿到 **5 帧**。
+4. 用 `ui_to_page.py` 的重组自洽校验复测：**重组误差 < 2/255**、输出为 RGBA 且有 alpha。
+5. 用 `download_ming_image_02.sh` 拉权重（`REPO`/`SUBDIR`/`SLUG` 可参数化，带 size+sha256 校验）。
+
+### 层数怎么规划
+
+层数不是越多越好：超过内容实际的分组数时模型会硬拆（例如把纯色背景拆成两层），
+重组误差反而上升。建议**由 PE 先规划层结构，再把层数写进 prompt**，而不是让调用方随手传：
+
+| 内容 | 建议层数 |
+| --- | --- |
+| 纯海报 / 单主体 | 2–3（主体 + 背景） |
+| UI 稿 / 卡片 | 4–6（文字 / 图标 / 卡片底 / 页面底） |
+| 复杂信息图 | 6 层左右，超出的入合成图 |
+
+实测参考：3 / 4 / 6 层均验证通过；4 层重组误差 1.05–1.21/255，
+文字层 98.2% 透明、对象层 94.3%，单次层分解 2048²/12 步约 24.4 s。
+
 ## ⚠️ TeaCache 不要用（§25 单因子实验）
 
 4 台配置 × 同 4 条 prompt × 2048² × 1:1 目视：
