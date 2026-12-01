@@ -9,6 +9,7 @@ failure modes, because a silently-defaulted gate would change every output while
 the pipeline looking healthy.
 """
 
+import ast
 import math
 
 import pytest
@@ -110,3 +111,56 @@ def test_adaln_disable_works_on_an_attribute_style_config() -> None:
     config = _Config(SimpleNamespace(minimax_h3_adaln_cache=True))
     assert _disable_adaln_cache_for_two_time(config, {"fl2va": 0.25}) is True
     assert config.cache_config.minimax_h3_adaln_cache is False
+
+
+def _pipeline_init() -> ast.FunctionDef:
+    """``MiniMaxH3Pipeline.__init__`` as an AST node."""
+    import inspect
+
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
+
+    tree = ast.parse(inspect.getsource(pipeline_minimax_h3))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3Pipeline":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    return item
+    raise AssertionError("MiniMaxH3Pipeline.__init__ not found")
+
+
+@pytest.mark.cpu
+def test_construction_applies_the_two_time_adaln_policy_before_building_the_dit() -> None:
+    """The AdaLN policy must be *invoked*, and before the DiT that reads the cache config.
+
+    ``_disable_adaln_cache_for_two_time`` was once defined and never called: the helper's
+    own tests stayed green, construction stayed green, and the failure only appeared on a
+    two-time partition's first forward. Building the real pipeline here would need 62 GB of
+    weights, so this pins the two structural facts that make the call effective:
+
+    * ``__init__`` passes it the resolved per-partition gates -- a hard-coded gate, or a
+      call that ignores them, would disable the cache for the wrong partitions;
+    * the call precedes ``self.transformer = ...``, which is what reads ``cache_config``.
+      Disabling after that point would be a silent no-op.
+    """
+    init = _pipeline_init()
+    calls = [
+        node
+        for node in ast.walk(init)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_disable_adaln_cache_for_two_time"
+    ]
+    assert len(calls) == 1, f"expected exactly one AdaLN policy call in __init__, got {len(calls)}"
+    assert any(isinstance(arg, ast.Attribute) and arg.attr == "_two_time_gate_by_partition" for arg in calls[0].args), (
+        "__init__ must pass self._two_time_gate_by_partition to the policy"
+    )
+
+    dit_lines = [
+        node.lineno
+        for node in ast.walk(init)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Attribute) and target.attr == "transformer" for target in node.targets)
+    ]
+    assert dit_lines, "MiniMaxH3Pipeline.__init__ no longer assigns self.transformer"
+    assert calls[0].lineno < min(dit_lines), (
+        f"the AdaLN policy (line {calls[0].lineno}) must run before the DiT is built "
+        f"(line {min(dit_lines)}); afterwards it would be a no-op"
+    )
