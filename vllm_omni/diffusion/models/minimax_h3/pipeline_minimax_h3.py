@@ -2017,6 +2017,12 @@ class MiniMaxH3Pipeline(
                 ref2va_release, self._base_schedule_by_partition["ref2va"]
             )
 
+        # Two-time (HyperFlow) partitions make adaln_proj a function of the interval
+        # (t, r), so the timestep-keyed AdaLN sidecar cannot serve them. Disable it at
+        # construction rather than letting the DiT raise halfway through a request.
+        if _disable_adaln_cache_for_two_time(od_config, self._two_time_gate_by_partition):
+            logger.info("MiniMax-H3 two-time conditioning: AdaLN cache disabled at construction")
+
         # Which contract this instance serves, resolved once here. Startup-level
         # on purpose: a request may not pick, because switching contracts
         # changes the output of every seed. Defaults to legacy, i.e. exactly
