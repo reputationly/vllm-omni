@@ -1,0 +1,17 @@
+{
+  "id": "r3_ref2va_four_images",
+  "prompt": "subject_definitions: <Picture 1>..<Picture 4> are four unrelated stills. Compose them into one coherent scene without merging their identities.\n\nsummary: A slow lateral camera move across a space that contains all four subjects.\n\ndetailed_description: [Shot 1] A tracking shot left to right past the four subjects of <Picture 1> through <Picture 4>, each held in its own depth plane, consistent single light source.\n\noverall_soundscape: Quiet room tone with soft air movement.\n\nnon_diegetic_music: N/A",
+  "aspect_ratio": "16:9",
+  "width": 1344,
+  "height": 756,
+  "fps": 24,
+  "num_inference_steps": 8,
+  "seed": 42,
+  "seconds": "5",
+  "extra_params": {
+    "task": "ref2va",
+    "flow_shift": 12,
+    "audio_flow_shift": 3
+  },
+  "image_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/vbvr_1_001.png,/nfs-models/wuhanjisuan894/h3_gate/assets/vbvr_2_001.png,/nfs-models/wuhanjisuan894/h3_gate/assets/vbvr_3_001.png,/nfs-models/wuhanjisuan894/h3_gate/assets/vbvr_4_001.png"
+}

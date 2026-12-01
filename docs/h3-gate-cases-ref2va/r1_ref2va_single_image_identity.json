@@ -1,0 +1,17 @@
+{
+  "id": "r1_ref2va_single_image_identity",
+  "prompt": "subject_definitions: <Subject 1>: the person in <Picture 1>. Preserve face proportions, hairstyle and clothing exactly.\n\nsummary: A five-second studio clip keeping <Subject 1> identical while they turn to camera and speak one line.\n\ndetailed_description: [Shot 1] <Subject 1> stands in a plain light-grey studio, three-quarter angle, soft key light from the left. They look down, then lift their head to camera at 00:02.000 and say <d>[Chinese] 我们开始吧。</d> The camera holds a static medium shot.\n\noverall_soundscape: Quiet room tone with soft air movement.\n\nnon_diegetic_music: N/A",
+  "aspect_ratio": "16:9",
+  "width": 1344,
+  "height": 756,
+  "fps": 24,
+  "num_inference_steps": 8,
+  "seed": 42,
+  "seconds": "5",
+  "extra_params": {
+    "task": "ref2va",
+    "flow_shift": 12,
+    "audio_flow_shift": 3
+  },
+  "image_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/ref_person.png"
+}

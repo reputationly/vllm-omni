@@ -1,0 +1,17 @@
+{
+  "id": "r4_ref2va_video_motion_transfer",
+  "prompt": "subject_definitions: <Video 1> supplies the motion and camera move to reproduce.\n\nsummary: Reproduce the motion of <Video 1> on a new subject in a new location.\n\ndetailed_description: [Shot 1] A lone hiker crosses a windswept ridge, reproducing the cadence and camera move of <Video 1> with a different subject and terrain. Overcast light, muted palette.\n\noverall_soundscape: Quiet room tone with soft air movement.\n\nnon_diegetic_music: N/A",
+  "aspect_ratio": "16:9",
+  "width": 1344,
+  "height": 756,
+  "fps": 24,
+  "num_inference_steps": 8,
+  "seed": 42,
+  "seconds": "5",
+  "extra_params": {
+    "task": "ref2va",
+    "flow_shift": 12,
+    "audio_flow_shift": 3
+  },
+  "video_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/ref_clip.mp4"
+}

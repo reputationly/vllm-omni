@@ -184,6 +184,34 @@ def minimax_h3_publish_denoise_progress(
     set_forward_context_denoise_total_steps(total_steps)
 
 
+MINIMAX_H3_TWO_TIME_DEDUP_NOTE = "two-time conditioning de-duplicates on the whole (t, r) pair, not on t alone"
+
+
+def minimax_h3_dedup_time_pairs(
+    timesteps: torch.Tensor,
+    endpoints: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reduce per-row ``(t, r)`` pairs to the distinct pairs the DiT embeds.
+
+    Two-time (HyperFlow) conditioning embeds an interval, so rows sharing ``t`` but
+    aiming at different endpoints are *different* inputs. De-duplicating on ``t`` alone
+    would collapse them and hand the wrong endpoint to half the rows — with the right
+    shape, so nothing downstream would notice. Sorting is lexicographic on
+    ``(t, r)``, which keeps ``unique_timesteps`` in the same order the single-time
+    de-duplication produced.
+
+    Returns ``(unique_timesteps, endpoint_timesteps, inverse_indices)``.
+    """
+    if timesteps.shape != endpoints.shape:
+        raise ValueError(
+            f"{MINIMAX_H3_TWO_TIME_DEDUP_NOTE}: timesteps {tuple(timesteps.shape)} and "
+            f"endpoints {tuple(endpoints.shape)} must match"
+        )
+    pairs = torch.stack((timesteps, endpoints), dim=-1)
+    unique_pairs, inverse_indices = torch.unique(pairs, dim=0, sorted=True, return_inverse=True)
+    return unique_pairs[:, 0], unique_pairs[:, 1], inverse_indices
+
+
 class MiniMaxH3DenoiseBranch:
     """Static per-branch state: packed layout + fixed forward kwargs.
 
@@ -328,6 +356,10 @@ class MiniMaxH3DenoiseBranch:
         audio_ref_cond_timestep: float,
         video_target_timesteps: torch.Tensor | None = None,
         audio_target_timesteps: torch.Tensor | None = None,
+        endpoint_pair: tuple[float, float] | None = None,
+        sigma_ratio: float | None = None,
+        video_cond_timestep: float | None = None,
+        audio_cond_timestep: float | None = None,
     ) -> dict[str, Any]:
         x = self.x_base.clone()
         x[0].index_copy_(0, self.img_pos_dev, video_rows)
@@ -343,14 +375,33 @@ class MiniMaxH3DenoiseBranch:
             video_target_timesteps=video_target_timesteps,
             audio_target_timesteps=audio_target_timesteps,
         )
-        unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
-        return {
+        if endpoint_pair is None:
+            unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
+            endpoint_timesteps = None
+        else:
+            endpoints = torch.empty_like(timesteps)
+            self.fill_endpoints(
+                endpoints,
+                timesteps,
+                r_video=endpoint_pair[0],
+                r_audio=endpoint_pair[1],
+                video_target_timesteps=video_target_timesteps,
+                audio_target_timesteps=audio_target_timesteps,
+                sigma_ratio=sigma_ratio,
+                video_cond_timestep=video_cond_timestep,
+                audio_cond_timestep=audio_cond_timestep,
+            )
+            unique_timesteps, endpoint_timesteps, inverse_indices = minimax_h3_dedup_time_pairs(timesteps, endpoints)
+        kwargs = {
             **self.static_kwargs,
             "x": x,
             "audio_x": audio_x,
             "unique_timesteps": unique_timesteps,
             "inverse_indices": inverse_indices,
         }
+        if endpoint_timesteps is not None:
+            kwargs["endpoint_timesteps"] = endpoint_timesteps
+        return kwargs
 
     def fill_timesteps(
         self,
@@ -401,6 +452,67 @@ class MiniMaxH3DenoiseBranch:
                     )
                 timesteps[target_positions] = target_timesteps
             timesteps[positions[~update_mask]] = condition_timestep
+
+    def fill_endpoints(
+        self,
+        endpoints: torch.Tensor,
+        timesteps: torch.Tensor,
+        *,
+        r_video: float,
+        r_audio: float,
+        video_target_timesteps: torch.Tensor | None = None,
+        audio_target_timesteps: torch.Tensor | None = None,
+        sigma_ratio: float | None = None,
+        video_cond_timestep: float | None = None,
+        audio_cond_timestep: float | None = None,
+    ) -> None:
+        """Fill the interval endpoint of every packed row, mirroring ``fill_timesteps``.
+
+        Pinned rows keep ``r == t``: a keyframe anchor or a reference clip has nowhere to
+        move, so its interval collapses to a point. Generated rows advance to the step's
+        endpoint.
+
+        Rows carrying their **own** timestep (latent edits / timeline guides) are a third
+        case. The edit path builds them as ``t_row = clamp(1 - mask * sigma, max=cond)``, so
+        the row's effective noise level is ``mask * sigma``. The interval-consistent
+        endpoint therefore applies the same mask to the *next* sigma::
+
+            r_row = min(1 - (1 - t_row) * sigma_next / sigma, cond)
+
+        which is the edit formula with ``sigma_next`` in place of ``sigma`` -- note the
+        identical ``max=cond`` clamp. That keeps three cases exact without special-casing:
+
+        * ``mask == 1``  -> ``r_row == r_video`` (a fully regenerated row is an ordinary one);
+        * a row clamped at ``cond`` -> ``r_row == cond == t_row`` (its interval collapses,
+          exactly like an anchor);
+        * ``0 < mask < 1`` -> ``r_row`` sits proportionally closer to clean than ``r_video``,
+          mirroring how the row itself starts proportionally cleaner than the batch.
+        """
+        if endpoints.shape != (self.seq_len,):
+            raise ValueError(f"endpoints must have shape ({self.seq_len},)")
+        endpoints.copy_(timesteps)
+        endpoints[self.img_pos_dev[self.update_mask_dev]] = float(r_video)
+        # A locked audio stream is held clean, so its interval is the point 1.0.
+        locked = self.locked_audio_rows is not None
+        endpoints[self.audio_pos_dev[self.audio_update_mask_dev]] = 1.0 if locked else float(r_audio)
+
+        if video_target_timesteps is None and audio_target_timesteps is None:
+            return
+        if sigma_ratio is None or video_cond_timestep is None or audio_cond_timestep is None:
+            raise ValueError("edit rows need sigma_ratio and both conditioning timesteps to derive an endpoint")
+        groups = (
+            (video_target_timesteps, self.img_pos_dev, self.update_mask_dev, video_cond_timestep),
+            (audio_target_timesteps, self.audio_pos_dev, self.audio_update_mask_dev, audio_cond_timestep),
+        )
+        for target_timesteps, positions, update_mask, cond_timestep in groups:
+            if target_timesteps is None:
+                continue
+            row_t = target_timesteps.to(device=self.device, dtype=torch.float32).reshape(-1)
+            target_positions = positions[update_mask]
+            if row_t.shape[0] != target_positions.shape[0]:
+                raise ValueError(f"edit rows {row_t.shape[0]} != target rows {target_positions.shape[0]}")
+            row_r = torch.clamp(1.0 - (1.0 - row_t) * float(sigma_ratio), max=float(cond_timestep))
+            endpoints[target_positions] = row_r
 
 
 def minimax_h3_prepare_denoise_rows(
@@ -473,6 +585,7 @@ def minimax_h3_denoise_loop(
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     sampler: str = "euler",
     renoise_generator: torch.Generator | None = None,
+    two_time: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -480,6 +593,9 @@ def minimax_h3_denoise_loop(
     conditional task, pass ``keyframe_cond_rows`` and/or ``audio_ref_rows`` to
     pin those rows across every step. The model's raw positive velocity is the
     update signal; MiniMax H3 only supports cfg-distilled checkpoints.
+
+    ``two_time`` enables HyperFlow interval conditioning: every step then also hands
+    the DiT the endpoint it is integrating towards, ``r_i = 1 - sigma_{i+1}``.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -531,6 +647,9 @@ def minimax_h3_denoise_loop(
         (video_edit, audio_edit),
         (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
     )
+    # Two-time (HyperFlow) conditioning is a property of the partition, so the branch
+    # carries it to the per-step call site instead of every caller re-deriving it.
+    positive.two_time = two_time
     state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
     num_steps = len(sigmas_video) - 1
 
@@ -588,6 +707,7 @@ __all__ = [
     "MINIMAX_H3_IMGVID_COND_TIMESTEP",
     "MINIMAX_H3_VIDEO_ROW_WIDTH",
     "MiniMaxH3DenoiseBranch",
+    "minimax_h3_dedup_time_pairs",
     "minimax_h3_denoise_loop",
     "minimax_h3_prepare_denoise_rows",
     "minimax_h3_publish_denoise_progress",

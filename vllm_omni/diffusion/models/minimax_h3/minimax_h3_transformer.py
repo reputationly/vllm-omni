@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -206,6 +207,13 @@ MINIMAX_H3_FP32_PARAM_NAMES = frozenset(
         "time_embedder.proj_in.bias",
         "time_embedder.proj_out.weight",
         "time_embedder.proj_out.bias",
+        # Two-time (HyperFlow) endpoint branch. Listed explicitly: this table is matched
+        # by full dotted name, so a baked partition's endpoint tensors would otherwise
+        # fall outside the fp32 guarantee and quietly load at model dtype.
+        "time_embedder.endpoint.proj_in.weight",
+        "time_embedder.endpoint.proj_in.bias",
+        "time_embedder.endpoint.proj_out.weight",
+        "time_embedder.endpoint.proj_out.bias",
         "final_layer.video_out.weight",
         "final_layer.video_out.bias",
         "final_layer.audio_out.weight",
@@ -283,6 +291,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "audio_x",
         "img_position_ids",
         "unique_timesteps",
+        "endpoint_timesteps",
         "inverse_indices",
         "update_mask",
         "update_audio_mask",
@@ -488,14 +497,185 @@ class MiniMaxH3TimeEmbedder(nn.Module):
                 weight,
             )
 
-        half = self.frequency_embedding_size // 2
-        freqs = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=_FP32_DTYPE, device=t.device) / half)
-        args = t.to(_FP32_DTYPE)[:, None] * freqs[None]
-        t_freq = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-        hidden, _ = self.proj_in(t_freq)
-        hidden = nn.functional.silu(hidden)
-        out, _ = self.proj_out(hidden)
-        return out
+        return minimax_h3_time_projection(self.proj_in, self.proj_out, self.frequency_embedding_size, t)
+
+
+def minimax_h3_time_projection(
+    proj_in: nn.Module,
+    proj_out: nn.Module,
+    frequency_embedding_size: int,
+    t: torch.Tensor,
+) -> torch.Tensor:
+    """The released dense timestep MLP: sinusoid -> proj_in -> SiLU -> proj_out, in fp32.
+
+    Factored out so the two-time embedder can run the same arithmetic over adopted
+    projections and over its endpoint branch without restating it.
+    """
+    half = frequency_embedding_size // 2
+    freqs = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=_FP32_DTYPE, device=t.device) / half)
+    args = t.to(_FP32_DTYPE)[:, None] * freqs[None]
+    t_freq = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    # vLLM's tensor-parallel linears return ``(output, bias)``; plain ``nn.Linear`` (used
+    # by test doubles) returns just the output.
+    hidden = proj_in(t_freq)
+    if isinstance(hidden, tuple):
+        hidden = hidden[0]
+    hidden = nn.functional.silu(hidden)
+    out = proj_out(hidden)
+    if isinstance(out, tuple):
+        out = out[0]
+    return out
+
+
+class MiniMaxH3TwoTimeEmbedder(nn.Module):
+    r"""Interval-conditioned timestep embedding: ``t_emb + gate * (r_emb - t_emb)``.
+
+    HyperFlow (Video Rebirth) conditions every step on the interval it integrates,
+    ``(t, r)``, rather than on the point ``t``. The released adapter carries rank-256
+    deltas for two identically shaped embedders -- ``time_embedder`` and
+    ``endpoint_time_embedder`` -- and the endpoint half has no counterpart in the base
+    checkpoint. :meth:`wrap` therefore creates it as a copy of the released embedder,
+    which is why the pair only exists once this module is installed.
+
+    ``base`` is the released :class:`MiniMaxH3TimeEmbedder` (the adapter's LoRA lands on
+    it), ``endpoint`` an identically shaped copy that embeds ``r`` (with its own LoRA),
+    and ``gate`` the blend factor recorded in the adapter metadata
+    (``hyperflow_gate``, 0.25 for the published 8-step release).
+
+    Unlike the upstream ``TwoTimeEmbedder`` this one needs no separate sinusoidal
+    projection: :meth:`MiniMaxH3TimeEmbedder.forward` takes raw timesteps and builds the
+    sinusoid internally, so both branches are invoked with raw ``t`` / ``r``.
+
+    ``passthrough=True`` degrades this to the released embedder (``r`` ignored). Combined
+    with disabling the adapter layers that reproduces the base model exactly, which is
+    what an A/B against the base pipeline relies on.
+    """
+
+    def __init__(self, base: nn.Module, endpoint: nn.Module, gate: float) -> None:
+        super().__init__()
+        # An AdaLN-pruned release replaces the dense projections with a lookup table, so
+        # there is nothing to copy for the endpoint branch. Refuse rather than build a
+        # wrapper that would quietly embed ``r`` through the base table.
+        if getattr(base, "adaln_rank", None) is not None:
+            raise ValueError(
+                "MiniMax-H3 two-time conditioning requires the released dense time embedder; "
+                "an AdaLN-pruned checkpoint only carries a lookup table and has no proj_in/proj_out "
+                "to copy for the endpoint branch"
+            )
+        gate_value = float(gate)
+        if not math.isfinite(gate_value):
+            raise ValueError(f"MiniMax-H3 two-time gate must be finite, got {gate!r}")
+        # Adopt the released projections instead of holding the released module as a
+        # `base` submodule. Nesting would rename `time_embedder.proj_in.weight` to
+        # `time_embedder.base.proj_in.weight`, and every real checkpoint still spells it
+        # without `base.` -- the native load path only warns on unknown names, so the
+        # whole released embedder would be skipped and run on its uninitialised memory.
+        self.proj_in = base.proj_in
+        self.proj_out = base.proj_out
+        self.frequency_embedding_size = base.frequency_embedding_size
+        # Kept readable for callers that probe it; always None here (pruned is refused).
+        self.adaln_rank = None
+        # The endpoint branch keeps its own module: those tensors are new.
+        self.endpoint = endpoint
+        self.gate = gate_value
+        self.passthrough = False
+        self._endpoint_timesteps: torch.Tensor | None = None
+
+    @classmethod
+    def wrap(
+        cls,
+        transformer: nn.Module,
+        gate: float,
+        *,
+        build_endpoint: Callable[[nn.Module], nn.Module],
+    ) -> MiniMaxH3TwoTimeEmbedder:
+        """Install the two-time embedder on ``transformer`` in place (idempotent).
+
+        Must run **after** the base weights are loaded and **before** any adapter is
+        injected: the endpoint branch is a snapshot of the released embedder, so a copy
+        taken later would already carry the adapter's delta.
+
+        ``build_endpoint`` supplies that snapshot as a *factory* rather than a
+        ``copy.deepcopy``. vLLM's ``BasevLLMParameter.__deepcopy__`` passes three
+        positional arguments to ``__new__``, which only accepts two, so deep-copying a
+        real H3 embedder raises ``TypeError`` -- the upstream reference's
+        ``copy.deepcopy`` works there only because it copies plain ``nn.Parameter``.
+        See :func:`_build_endpoint_embedder` for the engine's factory.
+        """
+        current = transformer.time_embedder
+        if isinstance(current, cls):
+            return current
+        endpoint = build_endpoint(current)
+        wrapper = cls(current, endpoint, gate)
+        transformer.time_embedder = wrapper
+        return wrapper
+
+    def set_endpoint(self, endpoint_timesteps: torch.Tensor | None) -> None:
+        """Set, or clear with ``None``, the endpoint of each distinct timestep."""
+        self._endpoint_timesteps = endpoint_timesteps
+
+    @contextmanager
+    def endpoint_context(self, endpoint_timesteps: torch.Tensor) -> Iterator[None]:
+        """Set the endpoints for one forward and clear them even if the forward raises."""
+        self.set_endpoint(endpoint_timesteps)
+        try:
+            yield
+        finally:
+            self.set_endpoint(None)
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        """t: [M] distinct timesteps -> [M, time_embed_dim] fp32."""
+        t = t.flatten()
+        t_emb = minimax_h3_time_projection(self.proj_in, self.proj_out, self.frequency_embedding_size, t)
+        if self.passthrough:
+            return t_emb
+        if self._endpoint_timesteps is None:
+            # Never fall back to single-time sampling: the output would look plausible
+            # and still be wrong, which is worse than a crash.
+            raise RuntimeError(
+                "MiniMax-H3 two-time conditioning needs the endpoint timesteps of this forward, "
+                "but none were set. Drive the denoise loop from a partition whose metadata "
+                "declares `two_time` so every step hands its interval endpoint over, or set "
+                "`passthrough=True` to run the released single-time embedder."
+            )
+        endpoint = self._endpoint_timesteps.to(device=t.device, dtype=t.dtype).flatten()
+        if endpoint.numel() != t.numel():
+            raise ValueError(
+                f"Got {t.numel()} distinct timesteps but {endpoint.numel()} endpoints; every "
+                "distinct timestep needs exactly one endpoint, built from the same de-duplication "
+                "that produced `unique_timesteps`."
+            )
+        r_emb = self.endpoint(endpoint)
+        return t_emb + self.gate * (r_emb - t_emb)
+
+
+def _build_endpoint_embedder(
+    arch: MiniMaxH3DiTArchConfig,
+    base: nn.Module,
+    *,
+    prefix: str = "time_embedder.endpoint",
+    copy_released: bool = True,
+) -> nn.Module:
+    """Build the endpoint branch of a two-time embedder as an independent copy.
+
+    A freshly constructed module plus ``load_state_dict`` replaces ``copy.deepcopy``:
+    vLLM's ``BasevLLMParameter.__deepcopy__`` calls ``type(self)(...)`` with three
+    positional arguments against a ``__new__`` that takes two, so deep-copying a real H3
+    embedder raises ``TypeError``. Rebuilding still copies the tensor *values*, so
+    mutating the base afterwards cannot move the endpoint.
+
+    The endpoint's own ``prefix`` is bookkeeping only: it does not change this module's
+    ``state_dict`` keys, which stay ``proj_in.*`` / ``proj_out.*``.
+
+    ``copy_released=False`` skips the copy for a **baked** partition: there the endpoint
+    tensors arrive from the checkpoint, and the module only has to exist before
+    ``load_weights`` streams them. The copy exists for the runtime-adapter path, where no
+    endpoint tensor is ever in a checkpoint.
+    """
+    endpoint = MiniMaxH3TimeEmbedder(arch, prefix=prefix)
+    if copy_released:
+        endpoint.load_state_dict(base.state_dict())
+    return endpoint
 
 
 def _sdpa_varlen_attention(
@@ -1162,6 +1342,20 @@ class MiniMaxH3DiTModel(nn.Module):
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
+        if getattr(self, "_two_time_endpoint_from_checkpoint", False):
+            loaded_names = getattr(self, "_loaded_param_names", None)
+            if loaded_names is not None:
+                required = {
+                    "time_embedder.endpoint.proj_in.weight",
+                    "time_embedder.endpoint.proj_out.weight",
+                }
+                missing = sorted(required - set(loaded_names))
+                if missing:
+                    raise ValueError(
+                        f"two-time conditioning is enabled but the endpoint branch was never loaded: {missing}. "
+                        "A baked partition must ship these tensors; a runtime adapter must instead be "
+                        "installed with copy_released=True after the base weights load."
+                    )
         for name, param in self.named_parameters():
             if name in MINIMAX_H3_FP32_PARAM_NAMES and param.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {param.dtype}.")
@@ -1234,6 +1428,15 @@ class MiniMaxH3DiTModel(nn.Module):
             if param is None:
                 if diffusers_weights:
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
+                if name.startswith("time_embedder.endpoint."):
+                    # The native path otherwise only warns. For this branch that would
+                    # leave the endpoint randomly initialised and produce plausible but
+                    # wrong output, so a missing module is an error, not a warning.
+                    raise ValueError(
+                        f"{name}: this checkpoint carries a two-time (HyperFlow) endpoint branch but the "
+                        "model has no endpoint module. The partition must declare `_minimax_h3.two_time` "
+                        "so the wrapper is installed before the weights load."
+                    )
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
@@ -1318,6 +1521,9 @@ class MiniMaxH3DiTModel(nn.Module):
         # is what ``post_load_weights`` needs to tell an incomplete checkpoint
         # apart from a path that never loaded through this method.
         self._loaded_pruned_buffers = loaded_pruned_buffers
+        # Also record which names landed, so ``post_load_weights`` can tell a baked
+        # two-time partition that shipped its endpoint tensors from one that did not.
+        self._loaded_param_names = loaded
         return loaded
 
     @staticmethod
@@ -1390,10 +1596,15 @@ class MiniMaxH3DiTModel(nn.Module):
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
+        endpoint_timesteps: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
 
         Returns (decoder_input [S_local, H] bf16, t_emb [M, t_dim] fp32).
+
+        ``endpoint_timesteps`` carries the interval endpoint ``r`` of each distinct
+        timestep for two-time (HyperFlow) partitions; it is ``None`` for every released
+        single-time checkpoint, which keeps that path bit-for-bit unchanged.
 
         ``num_requests`` defaults to a single packed request so callers that
         pre-date the continuous-batching change (e.g. TeaCache's extractor
@@ -1478,7 +1689,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
         )
 
-        t_emb = self.time_embedder(unique_timesteps)
+        t_emb = self._embed_timesteps(unique_timesteps, endpoint_timesteps)
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1495,7 +1706,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "vdn_config", None) is not None:
             raise ValueError("MiniMax H3 reference-KV offload does not support VDN-H3 hybrid attention")
         # The VDN_WINDOW_ATTN branch addresses video rows by their offsets in the full
-        # packed layout, which compaction renumbers; refuse rather than mis-window it.
+        # packed layout, which compaction renumbers; refuse rather than window it incorrectly.
         from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import iter_minimax_h3_blocks
 
         if any(getattr(block.attn, "vdn", None) is not None for block in iter_minimax_h3_blocks(self.blocks)):
@@ -1514,6 +1725,55 @@ class MiniMaxH3DiTModel(nn.Module):
             global_reference_rows=global_reference_rows,
             device=device,
         )
+
+    def enable_two_time(self, gate: float, *, copy_released: bool = True) -> MiniMaxH3TwoTimeEmbedder:
+        """Install HyperFlow interval conditioning on the released time embedder.
+
+        Two call orders, one per delivery path:
+
+        * ``copy_released=True`` (runtime adapter): call **after** the base weights load
+          and before any adapter delta. The endpoint is snapshotted from the loaded base.
+        * ``copy_released=False`` (baked partition): call **before** ``load_weights`` so
+          the endpoint parameters exist when the checkpoint's ``time_embedder.endpoint.*``
+          tensors stream in. Nothing is copied -- the checkpoint fills both branches.
+        """
+        # Which delivery path this instance is on. ``post_load_weights`` reads it to decide
+        # whether a checkpoint was *supposed* to carry the endpoint tensors; without it the
+        # "declared two_time but never loaded endpoint" case would go unnoticed.
+        self._two_time_endpoint_from_checkpoint = not copy_released
+        return MiniMaxH3TwoTimeEmbedder.wrap(
+            self,
+            gate,
+            build_endpoint=lambda base: _build_endpoint_embedder(self.arch, base, copy_released=copy_released),
+        )
+
+    def _embed_timesteps(
+        self,
+        unique_timesteps: torch.Tensor,
+        endpoint_timesteps: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Embed the distinct timesteps, conditioning on the interval endpoint if present.
+
+        Two-time (HyperFlow) partitions embed ``(t, r)``; every released checkpoint keeps
+        the single-time path bit-for-bit. Handing endpoints to a single-time checkpoint is
+        a caller bug, so it is rejected instead of silently dropped.
+        """
+        embedder = self.time_embedder
+        if not isinstance(embedder, MiniMaxH3TwoTimeEmbedder):
+            if endpoint_timesteps is not None:
+                raise ValueError(
+                    "endpoint_timesteps was supplied but this checkpoint carries the released "
+                    "single-time embedder; enable two-time conditioning through the partition's "
+                    "`two_time` metadata instead of passing endpoints per request"
+                )
+            return embedder(unique_timesteps)
+        if endpoint_timesteps is None:
+            # Deliberately not short-circuited here: the embedder owns the message for this
+            # failure mode, so there is exactly one text to grep for.
+            return embedder(unique_timesteps)
+        endpoints = endpoint_timesteps.view(-1).to(device=unique_timesteps.device)
+        with embedder.endpoint_context(endpoints):
+            return embedder(unique_timesteps)
 
     def forward(self, *, pdd_step: int | None = None, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -1536,6 +1796,23 @@ class MiniMaxH3DiTModel(nn.Module):
         audio_x = _required_kwarg(kwargs, "audio_x")
         img_position_ids = _required_kwarg(kwargs, "img_position_ids")
         unique_timesteps = _required_kwarg(kwargs, "unique_timesteps")
+        endpoint_timesteps = kwargs.get("endpoint_timesteps")
+        if endpoint_timesteps is not None:
+            # The cache precomputes adaln_proj per *timestep*. Under two-time conditioning
+            # the same t yields a different modulation for every endpoint r, and a stale hit
+            # has exactly the right shape -- it would corrupt output without raising.
+            #
+            # `self.adaln_cache` is always an object (it is built with max_bytes=0 when the
+            # feature is off), so "is it active" is the question, not "does it exist".
+            cache = getattr(self, "adaln_cache", None)
+            cache_active = cache is not None and (
+                getattr(cache, "max_bytes", 0) > 0 or getattr(cache, "offload_weights", False)
+            )
+            if cache_active:
+                raise ValueError(
+                    "the AdaLN cache is keyed on timestep only and cannot serve two-time (t, r) "
+                    "conditioning; disable the AdaLN cache for two-time partitions"
+                )
         inverse_indices = _required_kwarg(kwargs, "inverse_indices").view(-1).to(torch.long)
         update_mask = _required_kwarg(kwargs, "update_mask")
         token_tags = _required_kwarg(kwargs, "token_tags").view(-1).to(torch.long)
@@ -1654,6 +1931,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
+            endpoint_timesteps=endpoint_timesteps,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),
@@ -1858,6 +2136,8 @@ __all__ = [
     "MINIMAX_H3_FP32_BUFFER_NAMES",
     "MINIMAX_H3_FP32_PARAM_NAMES",
     "MiniMaxH3DiTModel",
+    "MiniMaxH3TwoTimeEmbedder",
+    "_build_endpoint_embedder",
     "_diffusers_qkv_target",
     "_diffusers_to_partition_name",
     "_reorder_grouped_qkv_to_qkv",

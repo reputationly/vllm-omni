@@ -1,0 +1,19 @@
+{
+  "id": "r7_ref2va_mixed_image_video_audio",
+  "prompt": "subject_definitions: <Subject 1>: the person in <Picture 1>. <Video 1> supplies the camera move, <Audio 1> the voice.\n\nsummary: Full three-way conditioning: identity from the picture, camera from the video, voice from the audio.\n\ndetailed_description: [Shot 1] <Subject 1> walks through a quiet corridor, camera reproducing <Video 1>'s move, and says <d>[Chinese] 到了，就是这里。</d> in the timbre of <Audio 1>.\n\noverall_soundscape: Quiet room tone with soft air movement.\n\nnon_diegetic_music: N/A",
+  "aspect_ratio": "16:9",
+  "width": 1344,
+  "height": 756,
+  "fps": 24,
+  "num_inference_steps": 8,
+  "seed": 42,
+  "seconds": "5",
+  "extra_params": {
+    "task": "ref2va",
+    "flow_shift": 12,
+    "audio_flow_shift": 3
+  },
+  "image_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/ref_person.png",
+  "video_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/cap12/ref_clip-4s.mp4",
+  "audio_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/ref_voice.wav"
+}

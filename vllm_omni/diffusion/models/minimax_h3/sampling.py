@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import init_logger
@@ -117,6 +117,10 @@ class MiniMaxH3ModelBatch:
             return logger.debug, "FastH3 Omni PDD executes requests separately with request-local step indices."
         if len({id(m.transformer) for m in models}) > 1:
             return logger.warning_once, "MiniMax H3 step batch contains requests for different task-specific DiTs."
+        if any(getattr(m.branch, "two_time", False) for m in models):
+            # The endpoint is per request: a packed forward carries one set of kwargs, so
+            # interval conditioning cannot describe two requests at once.
+            return logger.debug, "MiniMax H3 two-time (interval) requests run one forward per request."
         if any("reference_kv_state" in m.branch.static_kwargs for m in models):
             # Packed kwargs carry no per-request reference-KV state.
             return logger.debug, "MiniMax H3 reference-KV requests run separately."
@@ -185,6 +189,24 @@ class MiniMaxH3ModelBatch:
             prepared = [m.prepare(e) for m, e in zip(models, evaluations, strict=True)]
             if len(models) == 1:
                 _, rows, times, cond = prepared[0]
+                # HyperFlow conditions each row on the interval (t, r): r is the far side
+                # of this step, so it comes from the next sigma of the same schedule the
+                # sampler is about to integrate with. ``step_index`` is the current step
+                # (the sampler advances it after the step), hence ``+ 1``.
+                endpoint_kwargs: dict[str, Any] = {}
+                if getattr(models[0].branch, "two_time", False):
+                    state = evaluations[0].state
+                    sigmas_video, sigmas_audio = state.sigmas
+                    step = state.step_index
+                    sigma_video = float(sigmas_video[step])
+                    endpoint_kwargs = {
+                        "endpoint_pair": (1.0 - float(sigmas_video[step + 1]), 1.0 - float(sigmas_audio[step + 1])),
+                        # Edit rows integrate the same *relative* interval, so their
+                        # endpoint needs the ratio rather than a second schedule.
+                        "sigma_ratio": (float(sigmas_video[step + 1]) / sigma_video) if sigma_video > 0 else None,
+                        "video_cond_timestep": cond[0],
+                        "audio_cond_timestep": cond[1],
+                    }
                 kwargs = models[0].branch.forward_kwargs(
                     video_rows=rows[0][0],
                     audio_rows=rows[1][0],
@@ -194,6 +216,7 @@ class MiniMaxH3ModelBatch:
                     audio_ref_cond_timestep=cond[1],
                     video_target_timesteps=rows[0][1],
                     audio_target_timesteps=rows[1][1],
+                    **endpoint_kwargs,
                 )
             else:
                 kwargs = minimax_h3_batched_forward_kwargs(

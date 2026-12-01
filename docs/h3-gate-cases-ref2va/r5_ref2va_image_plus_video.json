@@ -1,0 +1,18 @@
+{
+  "id": "r5_ref2va_image_plus_video",
+  "prompt": "subject_definitions: <Subject 1>: the person in <Picture 1>. <Video 1> supplies the camera move.\n\nsummary: <Subject 1> performs a simple action while the camera reproduces <Video 1>'s move.\n\ndetailed_description: [Shot 1] <Subject 1> stands at a window and turns to look outside, while the camera reproduces the move of <Video 1>. Soft daylight, shallow depth of field.\n\noverall_soundscape: Quiet room tone with soft air movement.\n\nnon_diegetic_music: N/A",
+  "aspect_ratio": "16:9",
+  "width": 1344,
+  "height": 756,
+  "fps": 24,
+  "num_inference_steps": 8,
+  "seed": 42,
+  "seconds": "5",
+  "extra_params": {
+    "task": "ref2va",
+    "flow_shift": 12,
+    "audio_flow_shift": 3
+  },
+  "image_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/ref_person.png",
+  "video_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/ref_clip.mp4"
+}

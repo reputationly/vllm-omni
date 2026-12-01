@@ -59,6 +59,9 @@ def assemble(
     audio_shift: float,
     source_lora: str | None,
     lora_checkpoint: Path,
+    base_schedule: list[float] | None = None,
+    two_time_gate: float | None = None,
+    external_fusion_audit: str | None = None,
 ) -> None:
     index_path = base_partition / "model_index.json"
     if not index_path.is_file():
@@ -68,11 +71,27 @@ def assemble(
     if output.exists():
         raise FileExistsError(f"refusing to modify existing output: {output}")
 
-    provenance = fusion_provenance(
-        base_transformer=base_partition / "transformer",
-        fused_transformer=fused_transformer,
-        lora_checkpoint=lora_checkpoint,
-    )
+    if external_fusion_audit is None:
+        provenance = fusion_provenance(
+            base_transformer=base_partition / "transformer",
+            fused_transformer=fused_transformer,
+            lora_checkpoint=lora_checkpoint,
+        )
+    else:
+        # `verify_lora_fusion` understands the LightX2V Turbo layout only. HyperFlow has a
+        # different target set (it adds endpoint_time_embedder), so its fusion is audited by
+        # `tools/minimax_h3/bake_hyperflow_lora.py` instead. Record that explicitly rather
+        # than emitting a verification block that never ran.
+        metadata = read_lora_checkpoint_metadata(lora_checkpoint)
+        alpha: int | float = int(metadata.lora_alpha) if metadata.lora_alpha.is_integer() else metadata.lora_alpha
+        provenance = {
+            "source_lora": metadata.source_lora,
+            "source_lora_sha256": metadata.source_lora_sha256,
+            "lora_rank": metadata.lora_rank,
+            "lora_alpha": alpha,
+            "effective_lora_scale": metadata.effective_lora_scale,
+            "fusion_verification": {"method": "external", "verified_by": external_fusion_audit},
+        }
     if source_lora is not None and Path(source_lora).name != provenance["source_lora"]:
         raise ValueError(f"--source-lora names {source_lora!r}, but --lora-checkpoint is {provenance['source_lora']!r}")
 
@@ -81,17 +100,34 @@ def assemble(
     if not isinstance(release, dict) or release.get("partition") not in {"fl2va", "ref2va"}:
         raise ValueError(f"invalid MiniMax-H3 partition metadata in {index_path}")
 
-    schedule = uniform_base_schedule(num_inference_steps)
+    if base_schedule is None:
+        schedule = uniform_base_schedule(num_inference_steps)
+    else:
+        schedule = [float(value) for value in base_schedule]
+        # A distilled release ships the exact positions it was trained on; a grid of the
+        # wrong length would silently describe a different number of evaluations.
+        if len(schedule) != num_inference_steps + 1:
+            raise ValueError(
+                f"--base-schedule has {len(schedule)} boundaries, but "
+                f"--num-inference-steps {num_inference_steps} needs {num_inference_steps + 1}"
+            )
     release["base_schedule"] = schedule
     release["sigma_shift_scales"] = {"video": float(video_shift), "audio": float(audio_shift)}
     release["distilled"] = {
         "num_inference_steps": num_inference_steps,
         "recommended_num_inference_steps": num_inference_steps,
-        "supports_num_inference_steps_override": True,
+        # Two-time (HyperFlow) releases condition on the interval, so the grid is not
+        # interchangeable with a uniform one of another step count.
+        "supports_num_inference_steps_override": two_time_gate is None,
         "source_lora": provenance["source_lora"],
         "schedule_semantics": "recommended N+1 sigma boundaries for N transformer evaluations",
     }
     release["distilled"].update({key: value for key, value in provenance.items() if key != "source_lora"})
+
+    if two_time_gate is not None:
+        # Consumed by `_read_two_time_gate`: the pipeline installs the two-time embedder
+        # before the weight stream and validates that the endpoint branch was loaded.
+        release["two_time"] = {"gate": float(two_time_gate)}
 
     output.mkdir(parents=True)
     for component in COMPONENTS:
@@ -116,12 +152,33 @@ def main() -> None:
     parser.add_argument("--audio-shift", type=float, default=3.0)
     parser.add_argument("--source-lora")
     parser.add_argument(
+        "--base-schedule",
+        help="Comma-separated sigma boundaries (N+1 for N steps). Defaults to a uniform grid; "
+        "a distilled release must pass its own grid.",
+    )
+    parser.add_argument(
+        "--external-fusion-audit",
+        default=None,
+        metavar="TOOL",
+        help="Name the tool that audited the fusion when this assembler cannot (e.g. "
+        "`tools/minimax_h3/bake_hyperflow_lora.py`). Recorded verbatim in provenance; "
+        "omit to run the built-in Turbo audit.",
+    )
+    parser.add_argument(
+        "--two-time-gate",
+        type=float,
+        default=None,
+        help="Declare `_minimax_h3.two_time.gate` for a HyperFlow-style interval adapter.",
+    )
+    parser.add_argument(
         "--lora-checkpoint",
         type=Path,
         required=True,
         help="The exact LoRA fused into the transformer; its SHA, scale and sampled tensor math are verified.",
     )
     args = parser.parse_args()
+    if args.base_schedule is not None:
+        args.base_schedule = [float(part) for part in args.base_schedule.split(",") if part.strip()]
     assemble(**vars(args))
 
 

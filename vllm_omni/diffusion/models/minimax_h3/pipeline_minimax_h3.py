@@ -663,6 +663,67 @@ def _read_conditioning_numerics(release: Mapping[str, Any]) -> str | None:
             f"MiniMax H3 release conditioning_numerics must be one of {_MINIMAX_H3_CONDITIONING_NUMERICS}, "
             f"got {value!r}"
         )
+
+
+def _disable_adaln_cache_for_two_time(
+    od_config: Any,
+    gates: Mapping[str, float | None],
+) -> bool:
+    """Turn the AdaLN sidecar off when any partition uses two-time conditioning.
+
+    The sidecar precomputes ``adaln_proj`` per *timestep*; two-time makes it a function of
+    the interval ``(t, r)``, so a cache hit would carry the right shape and the wrong
+    numbers. The DiT refuses that at forward time -- disabling it at construction keeps the
+    failure from landing halfway through a request.
+
+    Returns whether anything was changed.
+    """
+    if not any(gate is not None for gate in gates.values()):
+        return False
+    cache_config = getattr(od_config, "cache_config", None)
+    if isinstance(cache_config, dict):
+        cache_config["minimax_h3_adaln_cache"] = False
+        return True
+    if cache_config is None:
+        return False
+    try:
+        cache_config.minimax_h3_adaln_cache = False
+    except (AttributeError, ValueError):
+        logger.warning("MiniMax-H3 two-time conditioning could not disable the AdaLN cache")
+        return False
+    return True
+
+
+def _read_two_time_gate(
+    release: Mapping[str, Any],
+    schedule: DMD2SigmaSchedule | None,
+) -> float | None:
+    """Read a partition's two-time (HyperFlow) blend gate, or ``None`` when absent.
+
+    The gate is part of the adapter's contract and ships in its metadata, so it is never
+    inferred from the request. An interval adapter is meaningless without the schedule it
+    was distilled on, hence the coupling check: a uniform grid cannot express the
+    intervals the blend was trained against.
+    """
+    block = release.get("two_time")
+    if block is None:
+        return None
+    if not isinstance(block, Mapping):
+        raise ValueError("MiniMax-H3 `two_time` metadata must be an object")
+    if schedule is None:
+        raise ValueError(
+            "MiniMax-H3 `two_time` conditioning requires a pinned `base_schedule`; "
+            "an interval adapter cannot run on a uniform grid"
+        )
+    gate = block.get("gate")
+    if gate is None:
+        raise ValueError("MiniMax-H3 `two_time` metadata must declare `gate`")
+    try:
+        value = float(gate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"MiniMax-H3 two-time gate must be numeric, got {gate!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"MiniMax-H3 two-time gate must be finite, got {gate!r}")
     return value
 
 
@@ -1572,6 +1633,9 @@ class MiniMaxH3Pipeline(
     # under. Absent keys keep the request-level default (euler, fp32 rows).
     _sampler_by_partition: ClassVar[Mapping[str, str | None]] = {}
     _conditioning_numerics_by_partition: ClassVar[Mapping[str, str | None]] = {}
+    # Partitions distilled with two-time (HyperFlow) interval conditioning carry their
+    # blend gate here; absent means the released single-time path.
+    _two_time_gate_by_partition: Mapping[str, float | None] = {}
     # Class-level default so an instance built without `__init__` -- the request
     # helpers are exercised that way in tests -- still resolves a contract, and
     # resolves the safe one. `__init__` shadows this per instance.
@@ -1941,11 +2005,17 @@ class MiniMaxH3Pipeline(
         self._sampler_by_partition = {expected_partition: _read_release_sampler(release)}
         self._conditioning_numerics_by_partition = {expected_partition: _read_conditioning_numerics(release)}
         self._shift_pinned_by_partition = {expected_partition: _read_release_shift_pinned(release)}
+        self._two_time_gate_by_partition = {
+            expected_partition: _read_two_time_gate(release, self._base_schedule_by_partition[expected_partition])
+        }
         if ref2va_model_path is not None:
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
             self._sampler_by_partition["ref2va"] = _read_release_sampler(ref2va_release)
             self._conditioning_numerics_by_partition["ref2va"] = _read_conditioning_numerics(ref2va_release)
             self._shift_pinned_by_partition["ref2va"] = _read_release_shift_pinned(ref2va_release)
+            self._two_time_gate_by_partition["ref2va"] = _read_two_time_gate(
+                ref2va_release, self._base_schedule_by_partition["ref2va"]
+            )
 
         # Which contract this instance serves, resolved once here. Startup-level
         # on purpose: a request may not pick, because switching contracts
@@ -2098,6 +2168,14 @@ class MiniMaxH3Pipeline(
             quant_config=transformer_quant_config,
             diffusers_weights=modular,
         )
+        # A two-time (HyperFlow) partition ships its endpoint branch as tensors, so the
+        # wrapper must exist before the weight stream (same contract as enable_vdn /
+        # enable_vsa_gates above). Nothing is copied here -- load_weights fills both
+        # branches from the checkpoint.
+        transformer_two_time_gate = self._two_time_gate_by_partition.get(expected_partition)
+        if transformer_two_time_gate is not None:
+            self.transformer.enable_two_time(transformer_two_time_gate, copy_released=False)
+            logger.info("MiniMax-H3 two-time (HyperFlow) conditioning: gate=%g", transformer_two_time_gate)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
@@ -2121,6 +2199,10 @@ class MiniMaxH3Pipeline(
                 quant_config=transformer_quant_config,
                 diffusers_weights=modular,
             )
+            ref_two_time_gate = self._two_time_gate_by_partition.get("ref2va")
+            if ref_two_time_gate is not None:
+                self.transformers_ref.enable_two_time(ref_two_time_gate, copy_released=False)
+                logger.info("MiniMax-H3 Ref2VA two-time (HyperFlow) conditioning: gate=%g", ref_two_time_gate)
 
         # Upstream VDNH3_ATTN contract. Kept under its own attribute so it does not
         # collide with our VDN_WINDOW_ATTN `self._vdn_local` below (manual §5.3).
@@ -2607,6 +2689,11 @@ class MiniMaxH3Pipeline(
     def _base_schedule_for_task(self, task: str) -> DMD2SigmaSchedule | None:
         partition = "ref2va" if task == "ref2va" else "fl2va"
         return self._base_schedule_by_partition.get(partition)
+
+    def _two_time_gate_for_task(self, task: str) -> float | None:
+        """The partition's two-time blend gate, or ``None`` for a single-time release."""
+        partition = "ref2va" if task == "ref2va" else "fl2va"
+        return self._two_time_gate_by_partition.get(partition)
 
     def _sampler_for_task(self, task: str) -> str | None:
         partition = "ref2va" if task == "ref2va" else "fl2va"
@@ -3935,6 +4022,7 @@ class MiniMaxH3Pipeline(
                     audio_cond_noise_aug_for_inference=(MINIMAX_H3_AUDIO_REF_COND_TIMESTEP),
                     video_edit=inputs["video_edit"],
                     audio_edit=inputs["audio_edit"],
+                    two_time=self._two_time_gate_for_task(task) is not None,
                     update_progress=lambda step, video, audio: progress.update(),
                 )
 

@@ -1,0 +1,17 @@
+{
+  "id": "r8_ref2va_15s_video_continue",
+  "prompt": "subject_definitions: <Video 1> is the opening of the shot to be continued.\n\nsummary: Continue the shot of <Video 1> for fifteen seconds without cutting.\n\ndetailed_description: [Shot 1] The move of <Video 1> continues past its end: the camera keeps travelling in the same direction and speed, the subject continues their action, light and palette held constant through 00:15.000.\n\noverall_soundscape: Quiet room tone with soft air movement.\n\nnon_diegetic_music: N/A",
+  "aspect_ratio": "16:9",
+  "width": 1344,
+  "height": 756,
+  "fps": 24,
+  "num_inference_steps": 8,
+  "seed": 42,
+  "seconds": "15",
+  "extra_params": {
+    "task": "ref2va",
+    "flow_shift": 12,
+    "audio_flow_shift": 3
+  },
+  "video_path": "/nfs-models/wuhanjisuan894/h3_gate/assets/cap12/ref_clip-4s.mp4"
+}

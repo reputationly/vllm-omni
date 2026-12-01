@@ -74,12 +74,17 @@ def read_lora_checkpoint_metadata(path: Path, *, with_sha256: bool = True) -> Lo
     path = path.expanduser().resolve()
     header = _safetensors_header(path)
     metadata = header.get("__metadata__") or {}
-    if "alpha" not in metadata:
-        raise ValueError(f"{path} declares no LoRA alpha; refusing to guess a merge scale")
+    # LightX2V publishes `alpha`; HyperFlow publishes `lora_alpha`. Both name the same
+    # adapter field, so accept either rather than forcing one vendor's spelling.
+    raw_alpha = metadata.get("alpha", metadata.get("lora_alpha"))
+    if raw_alpha is None:
+        raise ValueError(
+            f"{path} declares no LoRA alpha (neither `alpha` nor `lora_alpha`); refusing to guess a merge scale"
+        )
     try:
-        alpha = float(metadata["alpha"])
+        alpha = float(raw_alpha)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{path} has a non-numeric LoRA alpha: {metadata['alpha']!r}") from exc
+        raise ValueError(f"{path} has a non-numeric LoRA alpha: {raw_alpha!r}") from exc
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError(f"{path} has a non-positive or non-finite LoRA alpha: {alpha!r}")
 
