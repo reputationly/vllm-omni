@@ -465,7 +465,7 @@ LoRA 权重是 MiniMax-H3 的衍生作品，走 **MiniMax H3 社区许可**：
 | 本权重（已落地） | `/nfs-models/wuhanjisuan894/models/MiniMax-H3-HyperFlow-LoRA/` |
 | 官方未剪枝基座（diffusers 布局） | `/nfs-models/wuhanjisuan894/models/MiniMax-H3/{transformer,transformer_ref}/` |
 | 基座共享组件 | `/nfs-models/wuhanjisuan894/models/MiniMax-H3/FL2VA/{text_encoder,video_vae,audio_vae,tokenizer,processor}` |
-| 下载脚本 | `scripts/download_hyperflow_h3.sh`（含 sha256 清单 + 结构校验） |
+| 下载脚本 | `tools/minimax_h3/download_hyperflow_h3.sh`（含 sha256 清单 + 结构校验） |
 | DiT（改这） | `vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py` |
 | denoise loop（改这） | `vllm_omni/diffusion/models/minimax_h3/denoise_loop.py` |
 | 现有 LoRA loader（参考写法，别照抄常量） | `vllm_omni/diffusion/models/minimax_h3/lora.py`、`npu/lora.py` |
