@@ -354,3 +354,59 @@ tts2 **不能在新基座上上线**，除非：
 (a) 上游把 Breeze codec 的批处理补到 MRv2；或
 (b) 我们为 tts2 保留 V1（与"V1 已删除"冲突，需要单独维护）；或
 (c) 用多副本横向扩展补偿单副本 1/10 的吞吐（成本上不划算，且要重测 conc 曲线）。
+
+## 码率 ×2.7 的根因（已定位并验证修复）
+
+x264 会把完整编码参数写进码流 SEI，直接读两个产物即得：
+
+| 产物 | x264 options（节选） | 等效 preset |
+| --- | --- | --- |
+| 现网基线 | `cabac=1 ref=1 deblock=1:0:0 analyse=0x3:0x113 me=hex subme=2 … 8x8dct=1` | **veryfast** |
+| 同步后 | `cabac=0 ref=1 deblock=0:0:0 analyse=0:0 me=dia subme=0 … 8x8dct=0` | **ultrafast** |
+
+### 机制
+
+新镜像的 `entrypoints/openai/serving_video.py:758-766` 会在满足条件时**自动把
+`preencode_mp4` 打开**（上游 #10861「默认在 worker 上预编码 MP4」）：
+
+```python
+default_fps = self.preencode_mp4_default_fps          # 来自 model_metadata
+if (default_fps is not None and "preencode_mp4" not in gen_params.extra_args
+        and video_encoder_backend == "pyav" and not enable_frame_interpolation
+        and (not fps_provided or vp.fps == default_fps)):
+    gen_params.extra_args["preencode_mp4"] = True
+```
+
+而 worker 侧那条路径的码率参数默认是
+`{"preset": "ultrafast", "threads": "0"}`（`pipeline_minimax_h3.py:6069/6232`）。
+我方在服务端路径上设的 `veryfast` 因此**被绕过**——这也是"`encode` 阶段消失、
+改成 `save` 阶段"的原因。
+
+### 验证：保持预编码、只把编码参数改回 veryfast
+
+给请求加 `extra_params.video_codec_options = {"preset":"veryfast","threads":"0"}` 后：
+
+| | 基线 | 新镜像（ultrafast） | 新镜像（veryfast） |
+| --- | --- | --- | --- |
+| 文件大小 | 1,581,889 B | 4,736,358 B | **1,583,528 B** |
+| 码率 | 2,312,000 | 7,197,572 | **2,314,230** |
+| cabac/8x8dct | 1 / 1 | 0 / 0 | **1 / 1** |
+
+**体积与码率回到基线水平，且保留了上游 worker 侧预编码的延迟收益。**
+
+## 回答「码率是否导致了耗时与资源变化」
+
+**没有。** 同一次测量里三个臂的耗时与显存：
+
+| 臂 | 热态耗时 | 每卡峰值 |
+| --- | --- | --- |
+| 基线（veryfast，服务端编码） | 84.64 / 84.56 s | 20051 / 20111 MiB |
+| 新镜像（ultrafast，worker 预编码） | 84.72 / 84.61 s | 24433 / 23527 / 24007 / 24189（run2） |
+| 新镜像（veryfast，worker 预编码） | 84.66 s | **24433 MiB（最高）** |
+
+- 耗时三者一致（±0.1%），码率不影响耗时；
+- **veryfast 那一臂显存反而最高**，所以码率/编码档**不是显存上升的原因**。
+
+显存这项本身的测量噪声很大：新镜像多次测得每卡 20.79 ~ 24.43 GiB，基线却稳定在
+20.05~20.11 GiB。取最低值算 +0.74 GiB/卡、取最高值算 +4.3 GiB/卡。**该指标的结论
+必须用多次取样的尾部才对**，单次数据不足以判定是否超 +0.5 GiB 门限。
