@@ -18,9 +18,18 @@ pyzmq==27.1.0
 regex==2026.2.28
 requests==2.34.2
 safetensors==0.8.0
-scipy==1.13.1
+# Fork deviation (sync 2026-12-02): the upstream v0.34.0 test lock pins scipy
+# 1.13.1 / soxr 0.5.0.post1, but `librosa` 1.0.1 -- pulled in transitively by
+# diffusers / transformers / funasr / voxcpm / BS-RoFormer -- requires
+# ``scipy>=1.15.0`` and ``soxr>=1.0.0``. With the upstream pins the build gate
+# (tools/prepare_ci_telemetry.py --check-runtime) fails with four
+# incompatibilities, two of which are these. Production has been running
+# scipy 1.18.1 / soxr 1.1.0 (measured in the arm64-a100 sha256:cf9e6f8d image),
+# so these two are raised back to the production versions rather than pinning
+# librosa down (a librosa downgrade would change audio preprocessing).
+scipy==1.18.1
 soundfile==0.12.1
-soxr==0.5.0.post1
+soxr==1.1.0
 tokenizers==0.23.3
 tqdm==4.67.3
 transformers==5.22.0
