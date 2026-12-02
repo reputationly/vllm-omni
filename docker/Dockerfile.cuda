@@ -119,6 +119,22 @@ RUN pip install --no-cache-dir "git+https://github.com/thu-ml/SLA.git" \
 COPY deploy-configs/ /deploy-configs/
 COPY vllm_omni/deploy/soulxsinger_svs.yaml vllm_omni/deploy/soulxsinger_svc.yaml /deploy-configs/
 
+# Step 2f (opt-in): test-only deps, off by default to keep the serving image slim.
+# Build with `--build-arg INSTALL_TEST_DEPS=1` to get an image the repo's unit
+# suites can run in (`python -m pytest /app/vllm-omni/tests/...`). Without it a
+# GPU-node reproduction has no supported path: the served venv has no pytest and
+# installing it at test time means reaching PyPI from inside the cluster.
+# Placed after Step 2d/2e rather than before them so inserting this layer does not
+# rebuild the SpargeAttn source build.
+ARG INSTALL_TEST_DEPS=0
+COPY requirements/test.txt /tmp/requirements-test.txt
+RUN if [ "$INSTALL_TEST_DEPS" = "1" ]; then \
+      pip install --no-cache-dir -r /tmp/requirements-test.txt; \
+    else \
+      echo "INSTALL_TEST_DEPS=0: skipping test-only deps"; \
+    fi \
+    && rm -f /tmp/requirements-test.txt
+
 # NOTE(离线 HF cache,不烤进镜像):SoulX SVC 的 WhisperEncoder 加载
 # `openai/whisper-base`(~1.1G);AudioX 需 `t5-base` + `openai/clip-vit-base-patch32`;
 # MOSS 家族需 `OpenMOSS-Team/MOSS-Audio-Tokenizer[-Nano]`。这些与模型权重一样走
