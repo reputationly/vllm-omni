@@ -47,5 +47,8 @@ def require_request_id(info: dict[str, Any], stage: str) -> str:
         if isinstance(meta, dict):
             request_id = meta.get("request_id")
     if request_id is None:
+        # Native MRv2 buffers carry the runner-owned identity as req_id.
+        request_id = info.get("req_id")
+    if request_id is None:
         raise RuntimeError(f"NemotronVoiceChat {stage} requires a request_id in the runtime info.")
     return str(request_id)

@@ -297,6 +297,17 @@ def _make_talker(*, max_model_len: int = 4096) -> tuple[GepardTalkerForCondition
     return talker, fake
 
 
+def test_mrv2_req_ids_create_distinct_request_states() -> None:
+    """MRv2 names the request hook field ``req_id``, not ``request_id``."""
+    talker, _codec = _make_talker()
+    infos = [_ReqInfo.from_hook_kwargs({"req_id": req_id}, span=1) for req_id in ("req-a", "req-b")]
+    states = [talker._get_or_create_state(info.request_id) for info in infos]
+
+    assert [info.request_id for info in infos] == ["req-a", "req-b"]
+    assert states[0] is not states[1]
+    assert set(talker._active_states) == {"req-a", "req-b"}
+
+
 def _install_scripted_sampling(talker: GepardTalkerForConditionalGeneration, engine: _MiniEngine) -> None:
     """Replace the 32-head sampler with a scripted one.
 

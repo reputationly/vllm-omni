@@ -103,13 +103,18 @@ response shorter than the cap is the model finishing rather than a truncation.
   which sit outside any KV budget.
 - **Key flags:** none required. Guidance, the solver step count and the window
   geometry are fixed by the checkpoint and are not request parameters.
+- **Model runner:** both stages use the vLLM 0.34 MRV2 default. For the tested CUDA
+  configuration and stage-1 batch budget, see
+  [MiniMax-Music3 with Model Runner V2](../../docs/configuration/stage_configs.md#minimax-music3-with-model-runner-v2).
+- **Streaming:** `stream: true` returns SSE events and `stream_format: "audio"`
+  returns raw audio bytes, one window at a time with the default
+  `async_chunk: true`. Use `response_format: "pcm"` when streaming.
 - **Known limitations:**
-    - The external API is non-streaming; `stream: true` is rejected.
-    - `max_model_len` is 10,240, so a maximum-length prompt (5,000 tokens) and a
-    maximum-length song (9,000 frames) cannot both fit. Long captions shorten
-    the maximum song. This is a property of the checkpoint.
+    - Stage 0 reserves one context token to deliver the final audio. With the
+      default 10,240-token context, a 5,000-token prompt leaves room for 5,239
+      audio frames. Shorter prompts can use up to the 9,000-frame song limit.
     - The acoustic stage runs in float32. bfloat16 is accepted but measurably
-    degrades the solver.
+      degrades the solver.
 
 ### 2x H200 141GB
 
@@ -170,4 +175,3 @@ immediately.
 | `voice` | There is no speaker to select; the vocal comes from the caption |
 | `ref_audio`, `ref_text`, `language`, `task_type` | No reference-audio conditioning and no language tag |
 | `speed` | Only `1.0`. Tempo belongs in the caption, e.g. "at 92 BPM" |
-| `stream: true` | The external API is non-streaming |

@@ -12,6 +12,7 @@ class DiffusionModelMetadata:
     supports_multimodal_inputs: bool = False
     max_multimodal_image_inputs: int | None = None
     supports_mixed_reference_inputs: bool = False
+    supports_multiview_reference_inputs: bool = False
     # Multipart controls are exposed as ``control_reference`` plus
     # ``control_type`` by the video API.  A pipeline that opts in receives the
     # persisted upload through ``extra_args[control_type]["control_path"]``.
@@ -24,7 +25,14 @@ class DiffusionModelMetadata:
     # ratio. See `reference_images_bind_output_canvas` below, which lets a
     # startup-level contract override it for models that have one.
     reference_images_bind_output_canvas: bool = True
+
+    default_attention_backends: tuple[tuple[int, str], ...] = ()
     final_output_type: str | None = None
+    # Additional generation outputs for the default topology (e.g. Cosmos3
+    # can return images even though its default output is video).
+    additional_output_types: tuple[str, ...] = ()
+    # Whether a standalone audio output is served through /v1/audio/generate.
+    supports_audio_generation: bool = False
     # Whether ``/v1/videos`` accepts source media plus per-token video/audio
     # noise masks for latent initialization. Unknown pipelines must remain
     # opted out so uploaded files never reach a model that cannot consume them.
@@ -45,6 +53,14 @@ class DiffusionModelMetadata:
     # Whether ``/v1/videos/depth`` may serve this model: it takes one video path
     # and returns a ``video_depth`` payload of per-frame depth maps.
     supports_video_depth: bool = False
+    # Frame rate at which the worker muxes a pre-encoded MP4. When set, the video
+    # API's complete-MP4 requests pre-encode on the worker unless they opt out,
+    # ask for another frame rate, or enable frame interpolation.
+    preencode_mp4_default_fps: float | None = None
+
+    def default_attention_backend(self, capability_major: int | None) -> str | None:
+        """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
+        return dict(self.default_attention_backends).get(capability_major)
 
 
 # ``extra_args`` keys that only name a request (the video API's job-id tag for
@@ -68,7 +84,6 @@ QWEN_IMAGE_EDIT_PLUS_MAX_INPUT_IMAGES = 4
 QWEN_IMAGE_21_MAX_INPUT_IMAGES = 10
 # Upstream HunyuanImage-3.0 "Multi-Image Fusion" caps reference images at 3.
 HUNYUAN_IMAGE3_MAX_INPUT_IMAGES = 3
-JOY_IMAGE_EDIT_MAX_INPUT_IMAGES = 1
 # Boogu-Image editing (TI2I) supports a single reference image for now.
 BOOGU_IMAGE_MAX_INPUT_IMAGES = 1
 FLUX3_MAX_INPUT_IMAGES = 10
@@ -83,6 +98,10 @@ SENSENOVA_U1_MAX_INPUT_IMAGES = 9
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
+    "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
+    "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
+    "Praxis1Pipeline": DiffusionModelMetadata(final_output_type="actions"),
     "HyNomasPipeline": DiffusionModelMetadata(final_output_type="video"),
     "HyNomasModularPipeline": DiffusionModelMetadata(final_output_type="video"),
     "SeedVR2Pipeline": DiffusionModelMetadata(supports_multimodal_inputs=True, final_output_type="video"),
@@ -118,10 +137,6 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=BOOGU_IMAGE_MAX_INPUT_IMAGES,
     ),
-    "JoyImageEditPipeline": DiffusionModelMetadata(
-        supports_multimodal_inputs=True,
-        max_multimodal_image_inputs=JOY_IMAGE_EDIT_MAX_INPUT_IMAGES,
-    ),
     "MiniMaxH3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=9,
@@ -130,10 +145,12 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_latent_mask_editing=True,
         supports_timeline_guides=True,
         supports_latent_continuation=True,
+        preencode_mp4_default_fps=24.0,
         final_output_type="video",
         # H3 represents alignment padding as a second packed sequence.  The
         # packed TRTLLM backend consumes cu_seqlens and isolates that padding.
         attention_mask_free=True,
+        default_attention_backends=((10, "FLASHINFER_ATTN"),),
     ),
     # The modular alias is served by MiniMaxH3Pipeline and has the same
     # Ref2VA request contract and packed-sequence layout. Every field must stay
@@ -148,8 +165,10 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_latent_mask_editing=True,
         supports_timeline_guides=True,
         supports_latent_continuation=True,
+        preencode_mp4_default_fps=24.0,
         final_output_type="video",
         attention_mask_free=True,
+        default_attention_backends=((10, "FLASHINFER_ATTN"),),
     ),
     # MiniMax-H3-Image: t2i without references, edit with ordered references
     # ("Picture i"); it shares H3's packed layout and padding document.
@@ -209,6 +228,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         attention_mask_free=True,
         final_output_type="video",
     ),
+    "CausVidWanPipeline": DiffusionModelMetadata(final_output_type="video"),
     "WanT2VDMD2Pipeline": DiffusionModelMetadata(final_output_type="video"),
     "WanI2VDMD2Pipeline": DiffusionModelMetadata(final_output_type="video"),
     "LTX2Pipeline": DiffusionModelMetadata(final_output_type="video"),
@@ -225,16 +245,27 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         max_multimodal_image_inputs=1,
         final_output_type="video",
     ),
-    "LingBotVideoPipeline": DiffusionModelMetadata(final_output_type="video"),
+    "LingBotVideoPipeline": DiffusionModelMetadata(
+        final_output_type="video",
+        additional_output_types=("image",),
+    ),
+    # World requires causal multi-frame blocks and does not support Video's T2I mode.
+    "LingBotWorldCausalDMDPipeline": DiffusionModelMetadata(final_output_type="video"),
     "LongCatVideoAvatarPipeline": DiffusionModelMetadata(final_output_type="video"),
     "MagiHumanPipeline": DiffusionModelMetadata(final_output_type="video"),
     "DreamIDOmniPipeline": DiffusionModelMetadata(final_output_type="video"),
     "Cosmos3OmniDiffusersPipeline": DiffusionModelMetadata(
         supported_control_upload_types=("edge", "blur", "depth", "seg", "wsm"),
         final_output_type="video",
+        additional_output_types=("image",),
     ),
     "Cosmos3OmniPipeline": DiffusionModelMetadata(
         supported_control_upload_types=("edge", "blur", "depth", "seg", "wsm"),
+        final_output_type="video",
+        additional_output_types=("image",),
+    ),
+    "Cosmos3MultiviewPipeline": DiffusionModelMetadata(
+        supports_multiview_reference_inputs=True,
         final_output_type="video",
     ),
     "SanaVideoPipeline": DiffusionModelMetadata(final_output_type="video"),
@@ -244,6 +275,10 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         max_multimodal_image_inputs=1,
         final_output_type="video",
     ),
+    "Cosmos3NanoSimBimanualPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+    ),
 }
 
 _DIFFUSION_MODEL_METADATA_ALIASES = {
@@ -251,7 +286,6 @@ _DIFFUSION_MODEL_METADATA_ALIASES = {
     "LTX2TwoStagePipeline": "LTX2Pipeline",
     "LTX2DistilledOneStagePipeline": "LTX2DistilledPipeline",
     "LTX2DistilledTwoStagePipeline": "LTX2DistilledPipeline",
-    "LingBotWorldCausalDMDPipeline": "LingBotVideoPipeline",
     "BooguImageTurboPipeline": "BooguImagePipeline",
 }
 

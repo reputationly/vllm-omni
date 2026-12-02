@@ -62,6 +62,7 @@ class AudexXCodec1(nn.Module):
     """Stage-1 model for Audex TTA (GenerationModelRunner)."""
 
     input_modalities = "audio"
+    logits_vocab_size = 1
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

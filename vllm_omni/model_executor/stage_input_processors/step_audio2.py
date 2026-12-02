@@ -134,6 +134,10 @@ def thinker2token2wav_async_chunk(
         )
 
 
+# Chunk boundaries and lookahead use the complete generated audio prefix.
+setattr(thinker2token2wav_async_chunk, "_requires_full_token_history", True)
+
+
 def thinker2token2wav(
     source_outputs: list[Any],
     prompt: OmniTokensPrompt | TextPrompt | None = None,

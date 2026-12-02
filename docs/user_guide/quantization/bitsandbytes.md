@@ -42,14 +42,14 @@ layers, but they are not validated in this guide.
 ### Multi-Stage Omni/TTS Model (Qwen3-Omni, Qwen3-TTS)
 
 | Model | Scope | Status | Notes |
-|-------|-------|--------|-------|
+| --- | --- | --- | --- |
 | Qwen3-Omni | Thinker language-model stage | Not validated | Prefer checkpoint-supported ModelOpt FP8 or AutoRound paths |
 | Qwen3-TTS | TTS language-model stage | Not validated | No BitsAndBytes TTS stage support is documented |
 
 ### Multi-Stage Diffusion Model (BAGEL, GLM-Image)
 
 | Model | Scope | Status | Notes |
-|-------|-------|--------|-------|
+| --- | --- | --- | --- |
 | BAGEL | Stage-specific transformer or DiT module | Not validated | Requires explicit stage routing |
 | GLM-Image | Stage-specific transformer or DiT module | Not validated | Requires quality comparison with BF16 |
 
@@ -61,13 +61,11 @@ Python API:
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-omni = Omni(model="Tongyi-MAI/Z-Image-Turbo", quantization="bitsandbytes")
-
-omni_with_skips = Omni(
+omni = Omni(
     model="Tongyi-MAI/Z-Image-Turbo",
     quantization_config={
         "method": "bitsandbytes",
-        "ignored_layers": ["to_out"],
+        "ignored_layers": ["layers.0.attention.to_out.0"],
     },
 )
 
@@ -81,7 +79,7 @@ CLI:
 
 ```bash
 python text_to_image.py --model Tongyi-MAI/Z-Image-Turbo --quantization bitsandbytes
-python text_to_image.py --model Tongyi-MAI/Z-Image-Turbo --quantization bitsandbytes --ignored-layers "to_out"
+python text_to_image.py --model Tongyi-MAI/Z-Image-Turbo --quantization bitsandbytes --ignored-layers "layers.0.attention.to_out.0"
 vllm serve Tongyi-MAI/Z-Image-Turbo --omni --quantization bitsandbytes
 ```
 
@@ -91,8 +89,8 @@ vllm serve Tongyi-MAI/Z-Image-Turbo --omni --quantization bitsandbytes
 | ----------- | ------ | --------- | ------------- |
 | `method` | str | - | Quantization method (`"bitsandbytes"`) |
 | `quant_type` | str | `"nf4"` | 4-bit data type: `"nf4"` (recommended) or `"fp4"` |
-| `compress_statistics` | bool | `False` | Double-quantize block scaling statistics. Saves ~0.4% of the quantized weight bytes, but see the warning below |
-| `ignored_layers` | list[str] | `[]` | Layer name patterns to keep in BF16/FP16 |
+| `compress_statistics` | bool | `True` | Double-quantize block scaling statistics for better accuracy |
+| `ignored_layers` | list[str] | `[]` | Full layer names to keep in BF16/FP16 |
 
 ## Validation and Notes
 
@@ -123,8 +121,10 @@ Multi-GPU tensor parallelism (`tensor_parallel_size` > 1) is not validated for
 BitsAndBytes in diffusion models; each rank quantizes its own weight shard
 independently.
 
-If quality regresses, use `ignored_layers` to keep sensitive projections in BF16
-(for example `to_out` or `w2`).
+The Z-Image examples above exclude the output projection in transformer block 0.
+To exclude the feed-forward projection in that block as well, add
+`layers.0.feed_forward.w2` to the list. To skip a projection in several blocks,
+list its full name for each block (comma-separated for `--ignored-layers`).
 
 ```python
 omni = Omni(

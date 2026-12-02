@@ -58,37 +58,24 @@ vllm serve "$MODEL" --omni --deploy-config vllm_omni/deploy/ming_image.yaml --po
 
 For layer decomposition, set `MODEL` to `inclusionAI/Ming-Image-0.1-Design-Layer`.
 
-### 2x A100-40GB
+### Attention Backend
 
-The two stages split the checkpoint cleanly enough for 40 GiB cards, but the
-shipped `gpu_memory_utilization: 0.55` on stage 0 assumes an 80 GiB device and
-must be raised:
+On 2x H100, FlashAttention is the recommended default for both Design and Design-Layer.
 
-```yaml
-stages:
-  - stage_id: 0
-    gpu_memory_utilization: 0.95   # 0.55 only fits an 80 GiB card
+This recommendation was measured on 2x H100 NVL 94GB with vLLM 0.31.0,
+PyTorch 2.13.0+cu130, using 1024x1024 images, 12 steps and serial requests (`max_num_seqs: 1`, edge `max_inflight: 1`).
+
+To select it explicitly:
+
+```bash
+vllm serve "$MODEL" --omni \
+  --deploy-config vllm_omni/deploy/ming_image.yaml \
+  --diffusion-attention-backend FLASH_ATTN \
+  --port 8091
 ```
 
-Measured on 2x A100-PCIE-40GB (bfloat16, 12 steps, CFG 1.0, seed 42, this
-exact command):
-
-| Resolution | Latency | Peak stage-0 | Peak stage-1 |
-| --- | --- | --- | --- |
-| 1024x1024 (warm) | 4.8 s | 38.0 GiB | 16.9 GiB |
-| 2048x2048 (official default) | 30.4 s | 38.0 GiB | 36.5 GiB |
-
-Stage 0 sits at ~38 of 40 GiB purely from the 34 GB `mllm/` weights, so there is
-no headroom left for more resident sequences; keep `max_num_seqs: 1`. Stage 1
-has room at 1024 but is close to the limit at 2048.
-
-`diffusion_compile_granularity: none` is required on some builds: the shipped
-setting is `regional`, which compiles with `fullgraph=True`, and a single
-untraceable op is then a hard failure rather than a graph break. With vLLM
-0.33.0 the flash-attn varlen path trips Dynamo
-(`Unsupported: call to a callable object with no traceable __call__` on a
-`ctypes` `_FuncPtr`). Turning compilation off costs throughput but keeps the
-model usable; retest `regional` after moving to a matched vLLM build.
+SageAttention (`SAGE_ATTN`) 2.2.0 can produce black or corrupted images ([#8660](https://github.com/vllm-project/vllm-omni/issues/8660)).
+Use `FLASH_ATTN` as above or `TORCH_SDPA` with the default compilation settings instead.
 
 ## Text-to-image
 

@@ -37,6 +37,5 @@ vllm-omni serve "$MODEL" \
     --deploy-config vllm_omni/deploy/qwen3_tts.yaml \
     --host 0.0.0.0 \
     --port 8091 \
-    --gpu-memory-utilization 0.9 \
     --trust-remote-code \
     --omni

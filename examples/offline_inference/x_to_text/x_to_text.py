@@ -61,7 +61,6 @@ def main() -> None:
 
     omni_kwargs: dict[str, Any] = {
         "model": args.model,
-        "mode": "image-to-text" if image is not None else "text-to-text",
         "trust_remote_code": args.trust_remote_code or family in {"hunyuan_image3", "mammoth_moda2"},
         "log_stats": args.log_stats,
     }

@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_VISIBLE_DEVICES="${GPU}" vllm-omni serve "${TTS_MODEL}" \
     --deploy-config vllm_omni/deploy/qwen3_tts.yaml \
     --host 0.0.0.0 --port "${TTS_PORT}" \
-    --gpu-memory-utilization 0.9 --trust-remote-code --omni &
+    --trust-remote-code --omni &
 TTS_PID=$!
 trap 'kill ${TTS_PID} 2>/dev/null || true' EXIT
 

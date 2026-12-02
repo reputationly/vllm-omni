@@ -40,11 +40,12 @@ import torch
 import torch.nn as nn
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
@@ -53,13 +54,15 @@ from vllm_omni.diffusion.offloader import OffloadPlan
 from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
-from vllm_omni.metrics.usage import build_usage, validate_usage
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.metrics.usage import build_usage, validate_usage
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
     IMAGE_PAD,
     VISION_END,
     VISION_START,
+    scale_minimax_h3_reference_sizes_to_budget,
 )
 from vllm_omni.platforms import current_omni_platform
 
@@ -72,11 +75,10 @@ from .denoise_loop import (
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
-from .minimax_h3_transformer import MiniMaxH3DiTModel
+from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
-from vllm_omni.model_executor.models.minimax_h3.preprocessing import scale_minimax_h3_reference_sizes_to_budget
 
 logger = init_logger(__name__)
 
@@ -206,12 +208,7 @@ def minimax_h3_image_reference_size(
     return _nearest_grid_multiple(width * scale), _nearest_grid_multiple(height * scale)
 
 
-
-
-
-def _bound_references(
-    references: list[Image.Image], bounds: tuple[int, int], budget: int
-) -> list[Image.Image]:
+def _bound_references(references: list[Image.Image], bounds: tuple[int, int], budget: int) -> list[Image.Image]:
     """Resize a reference set for one consumer, then apply the shared pixel budget.
 
     The budget has to be applied on BOTH consumers: the VAE side decides the packed
@@ -376,19 +373,14 @@ def _load_reference(value: Any) -> Image.Image:
     if isinstance(value, (str, os.PathLike)) and os.path.isfile(value):
         size_bytes = os.path.getsize(value)
         if size_bytes > MINIMAX_H3_IMAGE_REFERENCE_MAX_BYTES:
-            raise OmniClientError(
-                "image reference exceeds 64 MiB "
-                f"({size_bytes / 1024 / 1024:.1f} MiB)"
-            )
+            raise OmniClientError(f"image reference exceeds 64 MiB ({size_bytes / 1024 / 1024:.1f} MiB)")
     if min(image.size) < MINIMAX_H3_IMAGE_REFERENCE_MIN_SIDE:
         raise OmniClientError(
-            "image reference must retain at least "
-            f"{MINIMAX_H3_IMAGE_REFERENCE_MIN_SIDE} pixels on each axis"
+            f"image reference must retain at least {MINIMAX_H3_IMAGE_REFERENCE_MIN_SIDE} pixels on each axis"
         )
     if max(image.size) > MINIMAX_H3_IMAGE_REFERENCE_MAX_SIDE:
         raise OmniClientError(
-            "image reference must not exceed "
-            f"{MINIMAX_H3_IMAGE_REFERENCE_MAX_SIDE} pixels on either axis"
+            f"image reference must not exceed {MINIMAX_H3_IMAGE_REFERENCE_MAX_SIDE} pixels on either axis"
         )
     if max(image.size) > MINIMAX_H3_IMAGE_MAX_REFERENCE_ASPECT * min(image.size):
         raise OmniClientError(
@@ -401,7 +393,14 @@ def _load_reference(value: Any) -> Image.Image:
 def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
     del od_config
 
-    def post_process_func(images: torch.Tensor, output_type: str = "pil"):
+    def post_process_func(
+        images: torch.Tensor,
+        output_type: str = "pil",
+        *,
+        sampling_params: OmniDiffusionSamplingParams | None = None,
+    ):
+        if sampling_params is not None:
+            output_type = sampling_params.output_type or output_type
         if output_type == "latent":
             return images
         if images.dtype == torch.uint8 and images.ndim == 4 and images.shape[-1] == 3:
@@ -437,7 +436,7 @@ class MiniMaxH3ImagePipeline(
     # Layerwise offload streams the DiT blocks and the Qwen3-VL encoder (the
     # same encoder class as MiniMax-H3). The image VAE stays resident: its
     # decode tiles replay CUDA graphs that capture the weight addresses.
-    _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
+    _offload_plan: OffloadPlan = OffloadPlan(
         offload_submodules={"token_refiner": "blocks"},
         resident_dit_paths=frozenset({"transformer"}),
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
@@ -464,6 +463,13 @@ class MiniMaxH3ImagePipeline(
         if getattr(parallel, "use_hsdp", False):
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
+        additional = od_config.additional_config or {}
+        retain = additional.get("minimax_h3_retain_resident_cores", False)
+        if type(retain) is not bool:
+            raise ValueError("minimax_h3_retain_resident_cores must be a bool")
+        if od_config.enable_sleep_mode:
+            validate_diffusion_sleep("MiniMaxH3ImagePipeline", additional)
+
         root = self._resolve_model_root(str(od_config.model), od_config.revision)
         self.model_root = root
         model_index = json.loads((root / "model_index.json").read_text(encoding="utf-8"))
@@ -483,7 +489,6 @@ class MiniMaxH3ImagePipeline(
             json.loads((self.pdd_heads_path.parent / "pdd_config.json").read_text(encoding="utf-8"))
         )
         self.num_steps = len(self.pdd_sigmas) - 1
-        additional = od_config.additional_config or {}
         self.min_generation_area: int | None = additional.get(
             "min_generation_area", MINIMAX_H3_IMAGE_DEFAULT_MIN_GENERATION_AREA
         )
@@ -507,6 +512,47 @@ class MiniMaxH3ImagePipeline(
         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
+        self._reuse_refined_text = additional.get(
+            "minimax_h3_reuse_refined_text",
+            False,
+        )
+        if type(self._reuse_refined_text) is not bool:
+            raise ValueError("minimax_h3_reuse_refined_text must be a bool")
+        if self._reuse_refined_text:
+            from vllm_omni.diffusion.attention.backends.flash_attn import (
+                FlashAttentionBackend,
+            )
+
+            parallel = od_config.parallel_config
+            if (
+                not current_omni_platform.is_cuda()
+                or transformer_quant_config is not None
+                or self.transformer._diffusers_weights
+                or od_config.diffusion_kv_cache_dtype not in (None, "auto", "float")
+                or get_tensor_model_parallel_world_size() != 2
+                or parallel.sequence_parallel_size != 1
+                or parallel.data_parallel_size != 1
+                or any(
+                    block.attn.attention.attn_backend is not FlashAttentionBackend
+                    for block in self.transformer.token_refiner.blocks
+                )
+            ):
+                raise ValueError(
+                    "Text reuse requires native unquantized CUDA Flash TP2/USP1/DP1",
+                )
+        independent = self.transformer.independently_managed_offload_paths()
+        if retain:
+            from vllm_omni.diffusion.offloader.config import resolve_offload
+
+            if not independent or resolve_offload(od_config).resident_layers <= 0:
+                raise ValueError("Retained cores need CPU AdaLN and resident DLO")
+        if independent:
+            paths = frozenset(f"transformer.{path}" for path in independent)
+            self._offload_plan = replace(
+                self._offload_plan,
+                independently_managed_submodules=paths,
+                retain_resident_storage=retain,
+            )
 
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
@@ -521,15 +567,18 @@ class MiniMaxH3ImagePipeline(
             self._reference_budget_cap = MINIMAX_H3_IMAGE_REFERENCE_BUDGET_CAP_DEFAULT
         elif isinstance(raw_reference_cap, bool) or not isinstance(raw_reference_cap, int) or raw_reference_cap < 0:
             raise ValueError(
-                f"{MINIMAX_H3_IMAGE_REFERENCE_BUDGET_CAP_KEY} must be a non-negative integer, "
-                f"got {raw_reference_cap!r}"
+                f"{MINIMAX_H3_IMAGE_REFERENCE_BUDGET_CAP_KEY} must be a non-negative integer, got {raw_reference_cap!r}"
             )
         else:
             self._reference_budget_cap = int(raw_reference_cap)
         self._reference_budget_auto = raw_reference_budget == MINIMAX_H3_IMAGE_REFERENCE_BUDGET_AUTO
         if self._reference_budget_auto or raw_reference_budget is None:
             self._reference_total_pixels = 0
-        elif isinstance(raw_reference_budget, bool) or not isinstance(raw_reference_budget, int) or raw_reference_budget < 0:
+        elif (
+            isinstance(raw_reference_budget, bool)
+            or not isinstance(raw_reference_budget, int)
+            or raw_reference_budget < 0
+        ):
             raise ValueError(
                 f"{MINIMAX_H3_IMAGE_REFERENCE_TOTAL_PIXELS_KEY} must be a non-negative integer or "
                 f"{MINIMAX_H3_IMAGE_REFERENCE_BUDGET_AUTO!r}, got {raw_reference_budget!r}"
@@ -596,8 +645,7 @@ class MiniMaxH3ImagePipeline(
         self._resident_bytes = self._count_resident_bytes()
         self._device_total_bytes = self._read_device_total_bytes()
         logger.info(
-            "MiniMax-H3-Image: reference-budget guard sees %.1f GiB resident, %.1f GiB device, "
-            "auto=%s cap=%d px",
+            "MiniMax-H3-Image: reference-budget guard sees %.1f GiB resident, %.1f GiB device, auto=%s cap=%d px",
             self._resident_bytes / 1024**3,
             self._device_total_bytes / 1024**3,
             self._reference_budget_auto,
@@ -681,6 +729,7 @@ class MiniMaxH3ImagePipeline(
                 None,
                 ["model_index.json", "pdd_*", "tokenizer/*", "processor/*", "vae/*"],
                 revision=revision,
+                require_all=True,
             )
         )
 
@@ -817,15 +866,16 @@ class MiniMaxH3ImagePipeline(
                 None,
             )
             if tier is None:
-                bands = ", ".join(f"{name}: {low}..{high} px" for name, low, high in MINIMAX_H3_IMAGE_BILLABLE_AREA_BANDS)
+                bands = ", ".join(
+                    f"{name}: {low}..{high} px" for name, low, high in MINIMAX_H3_IMAGE_BILLABLE_AREA_BANDS
+                )
                 raise OmniClientError(
                     f"unsupported_size: {width}x{height} ({area} px) is outside the billed tiers ({bands})",
                     status_code=400,
                 )
             if max(width, height) > MINIMAX_H3_IMAGE_MAX_OUTPUT_ASPECT * min(width, height):
                 raise OmniClientError(
-                    f"requested size must stay within {MINIMAX_H3_IMAGE_MAX_OUTPUT_ASPECT}:1, "
-                    f"got {width}x{height}"
+                    f"requested size must stay within {MINIMAX_H3_IMAGE_MAX_OUTPUT_ASPECT}:1, got {width}x{height}"
                 )
         if min_area is None and (width % 32 or height % 32 or width < 32 or height < 32):
             raise OmniClientError("width and height must be multiples of 32 when min_generation_area is disabled")
@@ -953,6 +1003,13 @@ class MiniMaxH3ImagePipeline(
         )
         if reference_kv_state is not None:
             branch.static_kwargs["reference_kv_state"] = reference_kv_state
+        # Upstream #?? refined-text reuse: only meaningful without reference grids,
+        # and only under eval/no_grad (it memoises per-request tensors).
+        refined_text = None
+        if self._reuse_refined_text and not grids:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("Refined text reuse requires eval and no_grad")
+            refined_text = MiniMaxH3RefinedText()
         try:
             self._run_pdd_steps(
                 branch=branch,
@@ -963,6 +1020,7 @@ class MiniMaxH3ImagePipeline(
                 deltas=deltas,
                 num_steps=num_steps,
                 reference_kv_state=reference_kv_state,
+                refined_text=refined_text,
             )
         finally:
             minimax_h3_publish_denoise_progress(None, None, None)
@@ -982,6 +1040,7 @@ class MiniMaxH3ImagePipeline(
         deltas: torch.Tensor,
         num_steps: int,
         reference_kv_state: Any | None = None,
+        refined_text: MiniMaxH3RefinedText | None = None,
     ) -> None:
         with self.progress_bar(total=num_steps) as progress_bar:
             for step in range(num_steps):
@@ -1008,7 +1067,11 @@ class MiniMaxH3ImagePipeline(
                 # follows in ``sampling.MiniMaxH3Model``.
                 if reference_kv_state is not None:
                     reference_kv_state.begin_step(step, sigma=float(sigmas[step]))
-                velocity, _ = self.transformer(pdd_step=step, **kwargs)
+                velocity, _ = self.transformer(
+                    pdd_step=step,
+                    refined_text=refined_text,
+                    **kwargs,
+                )
                 if reference_kv_state is not None:
                     reference_kv_state.end_step()
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
@@ -1021,9 +1084,7 @@ class MiniMaxH3ImagePipeline(
         check_request_cancellation()
         parsed = self._parse_request(request)
         canvas_w, canvas_h = parsed["canvas"]
-        reference_budget = (
-            self._reference_budget_cap if self._reference_budget_auto else self._reference_total_pixels
-        )
+        reference_budget = self._reference_budget_cap if self._reference_budget_auto else self._reference_total_pixels
         reference_budget = self._fit_reference_budget(
             reference_budget, len(parsed["references"]), canvas_w * canvas_h / 1e6
         )
@@ -1086,6 +1147,7 @@ class MiniMaxH3ImagePipeline(
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
         )
+
         def _usage_for(generated_images: int) -> dict:
             """Usage record for ``generated_images`` produced images (n can be > 1)."""
             record = build_usage(
@@ -1114,8 +1176,9 @@ class MiniMaxH3ImagePipeline(
         pixels = minimax_h3_quantize_image(pixels)
         if (canvas_w, canvas_h) != (parsed["width"], parsed["height"]):
             pixels = minimax_h3_resize_image_output(pixels, parsed["width"], parsed["height"])
-        # Hand the host uint8 HWC images: the writer needs no layout copy.
-        pixels = pixels.permute(0, 2, 3, 1).contiguous().cpu()
+        # Pack HWC on the host: device-side packing before the transfer can
+        # stall repeated native-4K requests on Rubin.
+        pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()
         # One image per ``num_outputs_per_prompt``; the batch dim is the billed count.
         return DiffusionOutput(output=pixels, usage=_usage_for(int(pixels.shape[0])))
 

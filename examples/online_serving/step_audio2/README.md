@@ -8,11 +8,16 @@ Please refer to [README.md](../../../README.md)
 
 ## Launch the Server
 
+Run these commands from the repository root. For Chat Completions, `--chat-template`
+selects Step-Audio2's native `<|BOT|>` / `<|EOT|>` format and maps `user` to `human`.
+
 ```bash
 # Async chunk mode (recommended — lower first-packet latency for TTS)
 vllm serve stepfun-ai/Step-Audio-2-mini --omni --port 8092 \
     --deploy-config vllm_omni/deploy/step_audio_2_async_chunk.yaml \
-    --trust-remote-code --enforce-eager
+    --chat-template vllm_omni/transformers_utils/chat_templates/step_audio2.jinja \
+    --trust-remote-code \
+    --stage-overrides '{"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'
 ```
 
 Sequential mode:
@@ -20,14 +25,18 @@ Sequential mode:
 ```bash
 vllm serve stepfun-ai/Step-Audio-2-mini --omni --port 8092 \
     --deploy-config vllm_omni/deploy/step_audio_2.yaml \
-    --trust-remote-code --enforce-eager
+    --chat-template vllm_omni/transformers_utils/chat_templates/step_audio2.jinja \
+    --trust-remote-code \
+    --stage-overrides '{"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'
 ```
 
 With local model:
 
 ```bash
 vllm serve /path/to/Step-Audio-2-mini --omni --port 8092 \
-    --trust-remote-code --enforce-eager
+    --chat-template vllm_omni/transformers_utils/chat_templates/step_audio2.jinja \
+    --trust-remote-code \
+    --stage-overrides '{"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'
 ```
 
 ## Send Requests
@@ -103,7 +112,7 @@ Transcribe audio to text.
 python openai_chat_completion_client.py \
     --query-type audio_to_text \
     --audio-path /path/to/speech.wav \
-    --prompt "Transcribe this audio."
+    --prompt "请记录下你所听到的语音内容。"
 ```
 
 ### 2. Text to Audio (TTS)
@@ -145,13 +154,12 @@ Step-Audio2 uses the OpenAI-compatible chat completions API:
   "messages": [
     {
       "role": "system",
-      "content": [{"type": "text", "text": "Transcribe the audio."}]
+      "content": [{"type": "text", "text": "请记录下你所听到的语音内容。"}]
     },
     {
       "role": "user",
       "content": [
-        {"type": "audio_url", "audio_url": {"url": "..."}},
-        {"type": "text", "text": "Please transcribe."}
+        {"type": "audio_url", "audio_url": {"url": "..."}}
       ]
     }
   ],
@@ -168,10 +176,10 @@ Step-Audio2 uses the OpenAI-compatible chat completions API:
 
 Benchmark via `/v1/audio/speech` (4x RTX 3090, 10 prompts, concurrency=1):
 
-| Mode | Mean TTFP | Mean E2E | Mean RTF |
-|------|-----------|----------|----------|
-| Sequential | 4316ms | 4316ms | 0.938 |
-| **Async Chunk** | **1437ms** | 4362ms | 0.949 |
+| Mode            | Mean TTFP  | Mean E2E | Mean RTF |
+| --------------- | ---------- | -------- | -------- |
+| Sequential      | 4316ms     | 4316ms   | 0.938    |
+| **Async Chunk** | **1437ms** | 4362ms   | 0.949    |
 
 Async chunk reduces TTFP by **67%** by streaming audio token chunks from Thinker to Token2Wav as they are generated. RTF < 1 in both modes (real-time capable).
 

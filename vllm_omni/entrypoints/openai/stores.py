@@ -69,6 +69,11 @@ class AsyncDictStore(Generic[T]):
         async with self._lock:
             return self._items.pop(key, None)
 
+    async def remove_many(self, keys: list[str]) -> None:
+        async with self._lock:
+            for key in keys:
+                self._items.pop(key, None)
+
     async def list_values(self) -> list[T]:
         async with self._lock:
             return list(self._items.values())

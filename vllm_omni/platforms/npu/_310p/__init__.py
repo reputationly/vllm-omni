@@ -26,6 +26,20 @@ def disable_jit_compile() -> None:
     torch_npu.npu.set_compile_mode(jit_compile=False)
 
 
+def disable_internal_format() -> None:
+    """Keep tensors in the plain layout the 310P op library expects.
+
+    Conv2d/Conv3d outputs are handed to the next op in the private NCDHW/NZ
+    "internal format". Several 310P ops do not accept it and fail at runtime
+    (for example ``reflection_pad3d`` in image VAEs). Disabling the option
+    makes every op see ordinary strided tensors; the cost is limited to
+    convolution-heavy modules, while the DiT is matmul-bound.
+    """
+    import torch_npu
+
+    torch_npu.npu.config.allow_internal_format = False
+
+
 def apply_patches() -> None:
     if not is_310p():
         return
