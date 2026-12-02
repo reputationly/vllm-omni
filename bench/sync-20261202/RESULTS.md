@@ -94,3 +94,23 @@ A7 里真正与合并相关的那半（`vdn_window` 守卫收窄到上游 `VDNH3
 以及 `VDNCheckpoint` 命名隔离）目前只能靠**代码与静态审计**背书：
 `vdnh3.py::from_od_config` 的早退在位、`LocalVDNCheckpoint` / 上游 `VDNCheckpoint`
 两套类名与 `self._vdn_local` / `self._vdn` 属性隔离都在（见进度文档 §5.3）。
+
+## tts2（Breeze-TTS-2，2 卡覆盖跑法）
+
+现网档两 stage 都写 `devices: "0"`，单卡会 OOM（11-14 交接 §8 已记）。
+两臂都用只读 bind-mount 把 stage1 改到 `"1"`、暴露 2 张卡，其余逐字相同。
+
+| | 热态耗时 | 分卡峰值 |
+| --- | --- | --- |
+| BASE | 0.900 s | GPU0 14991 / GPU1 **27419** MiB |
+| NEW | 0.759 / 0.637 s | GPU0 16139 / GPU1 **4669** MiB / GPU2 1033 / GPU3 1033 |
+
+输出正确性：NEW 手打一条 `/v1/audio/speech` → 200、103724 字节、合法 WAV 头
+（`RIFF…WAVE`），stage1 的 `qwen3_tts_code2wav` 正常在跑。**不是空响应**。
+
+⚠️ **这两组不可直接比**，标为待解释：
+1. 新镜像 stage1 只占 4.7 GiB，比基线少 22.7 GiB——像 CUDA graph 池没有按
+   `max_num_seqs:32 × max_model_len:32768` 预抓；若如此，单流更快但高并发下会退化，
+   必须补 conc8/conc16 才能定论。
+2. 新镜像 GPU2/GPU3 各有 1033 MiB 占用，而容器只应看到 0/1 两张卡；说明有组件绕过了
+   `CUDA_VISIBLE_DEVICES` 摸到了全部 4 张卡。这一点本身值得单独查。
