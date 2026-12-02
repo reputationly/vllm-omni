@@ -1410,3 +1410,40 @@ def test_encode_video_bytes_keeps_native_size_without_a_delivery_request():
     with av.open(BytesIO(video_bytes)) as container:
         stream = container.streams.video[0]
         assert (stream.codec_context.width, stream.codec_context.height) == (1344, 768)
+
+
+def test_unpack_video_generation_result_accepts_upstream_dataclass() -> None:
+    """The job path must survive upstream's switch from a tuple to a dataclass.
+
+    Regression guard for the 2026-12-02 sync image: `generate_video_bytes` started
+    returning `EncodedVideoResult`, and the tuple-only unpacker raised
+    `TypeError: object of type 'EncodedVideoResult' has no len()` *after* the
+    diffusion run had already finished — a whole GPU pass burned on every video
+    request, with the task reported as failed.
+    """
+    from vllm_omni.entrypoints.openai.serving_video import EncodedVideoResult
+    from vllm_omni.entrypoints.openai.video.generation.helpers import _unpack_video_generation_result
+
+    result = EncodedVideoResult(
+        video_bytes=b"mp4",
+        stage_durations={"denoise": 1.5},
+        peak_memory_mb=2.5,
+        action=None,
+        video_metadata={"fps": 24},
+    )
+    video_bytes, durations, peak, action, metadata = _unpack_video_generation_result(result)
+    assert video_bytes == b"mp4"
+    assert durations == {"denoise": 1.5}
+    assert peak == 2.5
+    assert action is None
+    assert metadata == {"fps": 24}
+
+
+def test_unpack_video_generation_result_keeps_legacy_tuple_form() -> None:
+    from vllm_omni.entrypoints.openai.video.generation.helpers import _unpack_video_generation_result
+
+    five = (b"mp4", {"decode": 0.5}, 1.25, None, {"fps": 30})
+    assert _unpack_video_generation_result(five) == (b"mp4", {"decode": 0.5}, 1.25, None, {"fps": 30})
+
+    four = (b"mp4", {"decode": 0.5}, 1.25, None)
+    assert _unpack_video_generation_result(four) == (b"mp4", {"decode": 0.5}, 1.25, None, {})

@@ -457,15 +457,33 @@ class VideoRequestResources:
 
 
 def _unpack_video_generation_result(
-    result: Sequence[object],
+    result: object,
 ) -> tuple[bytes, dict[str, float], float, VideoAction | None, dict[str, object]]:
+    """Normalise ``generate_video_bytes``'s return into the five fields a video job needs.
+
+    Upstream returns an :class:`~vllm_omni.entrypoints.openai.serving_video.EncodedVideoResult`
+    dataclass; this fork's older callers returned a bare 4- or 5-tuple. Accepting both is
+    not defensive padding: the mismatch only shows up *after* the diffusion run has
+    finished, so a shape change on either side turns every video request into a wasted
+    GPU pass plus a failed task (observed on the 2026-12-02 sync image, where ``len()``
+    on the dataclass raised ``TypeError: object of type 'EncodedVideoResult' has no len()``).
+    """
+    if hasattr(result, "video_bytes"):
+        raw_metadata = getattr(result, "video_metadata", None)
+        return (
+            cast(bytes, result.video_bytes),
+            cast(dict[str, float], getattr(result, "stage_durations", {})),
+            float(getattr(result, "peak_memory_mb", 0.0)),
+            cast(VideoAction | None, getattr(result, "action", None)),
+            {str(k): v for k, v in raw_metadata.items()} if isinstance(raw_metadata, dict) else {},
+        )
     video_metadata: dict[str, object] = {}
-    if len(result) == 5:
-        video_bytes, stage_durations, peak_memory_mb, action, raw_metadata = result
+    if len(cast(Sequence[object], result)) == 5:
+        video_bytes, stage_durations, peak_memory_mb, action, raw_metadata = cast(Sequence[object], result)
         if isinstance(raw_metadata, dict):
             video_metadata = {str(key): value for key, value in raw_metadata.items()}
     else:
-        video_bytes, stage_durations, peak_memory_mb, action = result
+        video_bytes, stage_durations, peak_memory_mb, action = cast(Sequence[object], result)
     return (
         cast(bytes, video_bytes),
         cast(dict[str, float], stage_durations),
