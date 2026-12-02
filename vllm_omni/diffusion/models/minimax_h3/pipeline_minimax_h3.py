@@ -5443,6 +5443,11 @@ class MiniMaxH3Pipeline(
                 base_token_tags=base_text[1] if base_text is not None else None,
             ), window_text
         finally:
+            # Upstream shuts its noise `executor` down here. That producer is disabled
+            # on this branch (manual 3.2), so there is no executor to join -- the
+            # `try/finally` is kept only so the structure still matches upstream's,
+            # which keeps the next sync's diff small. Do not delete it as dead code
+            # without re-reading 3.2 first.
             pass
 
     def _prepare_request_inputs(self, raw_prompt: Any, sampling: Any) -> dict[str, Any]:
