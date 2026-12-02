@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -809,6 +810,11 @@ class MiniMaxH3Attention(nn.Module):
         return combine_hybrid_output(out, branch_partial, video_span)
 
 
+# Fork: upstream's fused fc1+SwiGLU kernel changes the arithmetic (different sha256 for
+# the same seed) and costs peak memory, so it stays opt-in per deployment.
+FUSE_FC1_SWIGLU_ENV = "VLLM_OMNI_H3_FUSE_FC1_SWIGLU"
+
+
 class MiniMaxH3MLP(nn.Module):
     def __init__(
         self,
@@ -880,6 +886,23 @@ class MiniMaxH3MLP(nn.Module):
         return out
 
     def _fuse_fc1_swiglu(self, x: torch.Tensor) -> bool:
+        """Whether to run the MLP through upstream's fused fc1+SwiGLU kernel.
+
+        **Opt-in, default off** (fork decision, sync 2026-12-02). The fused kernel
+        changes the arithmetic -- it is not bit-identical to ``fc1 -> act_fn`` --
+        and it also costs measurable peak memory. Measured on the A100-40G
+        h3-ref2va profile against the released image:
+
+        * same seed, same request: fused produces a different MP4 sha256
+          (``89ef85fb…`` vs the released image's ``403f0468…``), so the fork's
+          seed contract (§5.3) no longer holds;
+        * peak memory +~0.2 GiB per GPU versus the row-chunked path.
+
+        Enable it per deployment with ``VLLM_OMNI_H3_FUSE_FC1_SWIGLU=1`` once a
+        quality A/B has signed off on the changed numerics.
+        """
+        if os.getenv(FUSE_FC1_SWIGLU_ENV, "0") != "1":
+            return False
         fc1 = self.fc1
         return (
             not isinstance(fc1, BaseLayerWithLoRA)
