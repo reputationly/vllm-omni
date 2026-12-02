@@ -79,7 +79,12 @@ stages:
       repetition_penalty: 1.0
 
   - stage_id: 1
-    model_runner: v1
+    # Upstream #10365 removed ModelRunner V1 together with the vLLM 0.34 base, and
+    # `resolve_stage_model_runner` now raises "Model Runner V1 is not supported with
+    # vLLM 0.34" — a `v1` here is a hard startup failure, not a fallback. Both stages
+    # therefore declare v2. Slot-1 behaviour changed from the released image, so this
+    # still needs the L8 / A-B pass before rollout (sync manual §3.1).
+    model_runner: v2
     max_num_seqs: 64
     gpu_memory_utilization: 0.3
     # The codec decode replays its own CUDA graphs per (batch, frames) bucket.
