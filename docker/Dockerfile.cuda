@@ -107,8 +107,13 @@ RUN pip install --no-cache-dir "git+https://github.com/thu-ml/SLA.git" \
       || echo "WARN: SLA install failed (SLA_ATTN / SLA_SAGE2_ATTN backends won't be available)"
 
 # Step 2c: Bake the A100 40G x2 deploy-configs for the 8B MOSS models (TTSD /
-# SoundEffect / VoiceGenerator) + SoulX-Singer SVS/SVC to a stable in-image path
-# so GPUStack can reference them via `--deploy-config /deploy-configs/<x>.yaml`.
+# SoundEffect / VoiceGenerator) + SoulX-Singer SVS/SVC + Fish Audio Drama 3 INT4
+# to a stable in-image path so GPUStack can reference them via
+# `--deploy-config /deploy-configs/<x>.yaml`.
+# Drama 3 needs them baked rather than read off NFS: its upstream 1xH200 default
+# (0.78/0.10, 128 seqs, capture <=4096) OOMs the DAC stage on a 40 GB card, so the
+# served profile *is* the 0.70/0.12 (single card) or 0.90/0.30 split (two cards)
+# file below -- an image without it cannot serve the model on A100 at all.
 # These COPYs use specific paths, so they only invalidate when those files change
 # (not on every source edit); kept before `COPY .` to isolate them.
 COPY deploy-configs/ /deploy-configs/
