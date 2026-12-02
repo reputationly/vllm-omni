@@ -1523,7 +1523,10 @@ async def _parse_video_form(
                 or app_stage_configs
                 or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
             )
-            decode_spec = _reference_video_decode_spec(request, stage_configs)
+            # Fork: pass the handler. Upstream declares the `handler` branch but its own
+            # call site omits it, which leaves `reference_video_decode_frame_cap` dead
+            # there; this deployment's per-instance frame cap depends on it.
+            decode_spec = _reference_video_decode_spec(request, stage_configs, handler)
         reference_image = None
         reference_video = None
         reference_audio: ReferenceAudio | None = None
@@ -1614,6 +1617,13 @@ async def _parse_video_form(
                 raise HTTPException(400, detail=str(exc)) from exc
         if audio_paths:
             reference_audio = ReferenceAudio(path=audio_paths if len(audio_paths) > 1 else audio_paths[0])
+        # Fork: complete the order *after* the audio bucket is final, not before.
+        # `audio_reference` is decoded past the point where the upload order was
+        # derived, so an order fixed there names fewer audio references than
+        # actually arrived -- and `ordered_references_from_request` requires the
+        # order to name every reference, so leaving it short turns a legal
+        # combination into a hard failure deep in the worker.
+        request.reference_order = _order_with_separate_audio(request.reference_order, num_audios=len(audio_paths))
 
         if normalized_control_type is not None:
             try:

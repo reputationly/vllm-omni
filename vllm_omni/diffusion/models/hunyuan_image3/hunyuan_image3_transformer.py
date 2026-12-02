@@ -1740,6 +1740,17 @@ class HunYuanSparseMoeBlock(nn.Module):
         # always runs in FP32 (official Hunyuan ``HunyuanTopKGate.wg`` is
         # constructed with ``dtype=torch.float32``). ``None`` remains accepted
         # for callers that explicitly opt out of the FP32 router.
+        #
+        # Fork history (sync 2026-12-02): this repo used to decide per-checkpoint
+        # -- it passed ``quant_config`` through unless the checkpoint listed
+        # ``mlp.gate`` in ``llm_int8_skip_modules``, because vLLM's BnB skip
+        # matcher compares individual path components and absolute prefixes, so
+        # the relative dotted entry ``mlp.gate`` never matches
+        # ``layers.N.mlp.gate``. Upstream #10260 made the router unconditionally
+        # unquantized, which subsumes that workaround: the gate can no longer be
+        # quantized at all, so the skip-list quirk stops mattering. Adopted as
+        # upstream has it -- if an NF4 artifact ever ships a *packed* gate this
+        # now fails loudly at load instead of silently reading BF16 weights.
         self._shared_router_dtype = shared_router_dtype
         self.gate = ReplicatedLinear(
             config.hidden_size,
