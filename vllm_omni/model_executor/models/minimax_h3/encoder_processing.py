@@ -45,7 +45,6 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     MINIMAX_H3_MAX_STANDARD_SECONDS,
-
     check_continuation_conditions,
     max_output_seconds,
     resolve_long_video_mode,

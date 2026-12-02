@@ -44,7 +44,6 @@ from vllm_omni.diffusion.sched.request_scheduler import (
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.worker import WorkerProc
 from vllm_omni.errors import client_error_from_metadata, is_client_error_status
-
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
