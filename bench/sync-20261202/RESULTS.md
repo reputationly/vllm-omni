@@ -312,3 +312,45 @@ codec 批处理路径变化；需要在那条提交链上定位 stage1 为什么
 **这一条优先于其它所有待决项。** 其它模型（h3-image / music3 / H3 视频）都没有
 吞吐回归的证据；tts2 是唯一一个"单流看起来变好、并发实际崩掉"的，也说明**单流
 基准会掩盖批处理类回归**——这次是靠并发用例才抓到的。
+
+## ✅ tts2 吞吐回归的根因：V1 → V2 强制迁移（不是配置、不是我们的合并代码）
+
+两次假设被证伪后，对比两镜像的默认 runner 拿到决定性证据：
+
+| 镜像 | `stage_config.py` 默认 `model_runner` | V1 runner 类 |
+| --- | --- | --- |
+| 旧（现网） | **`"v1"`** | 存在（worker/ 下 5 个 model_runner 文件） |
+| 新（同步后） | **`"v2"`** | 已删除（上游 #10365） |
+
+`breeze_tts_2_throughput.yaml` **没有写 `model_runner`**，于是：
+
+- 旧镜像两个 stage 都跑 **Model Runner V1** → 会批处理、有 CUDA graph 池
+  （stage1 27.4 GiB）→ conc16 **35.5x**；
+- 新镜像被迫跑 **Model Runner V2** → stage1 逐条处理、无图池（stage1 3.6 GiB）
+  → conc16 **3.6x**。
+
+日志里 `stage-0 Bound native MRv2 connector read` 与之吻合。
+
+### 被证伪的两个假设（记下来免得重走）
+
+1. 我上一轮猜"融合核导致 md5/显存差异"——复测 sha256 完全相同，证伪。
+2. 这轮猜"缺 `decode_cudagraph_batch_sizes` / `decode_batch_max_size` 配置"——给 stage1
+   加上 `[1,2,4,8,16,32]` + `decode_batch_max_size: 32` 后，conc8/16 仍是 3.58/3.62x，
+   显存仍是 18750 MiB，**毫无变化**，证伪。
+
+### 影响面比 tts2 更大（重要）
+
+任何**没有显式写 `model_runner`** 的现网档，在这次升级后都从 V1 静默换到 V2。
+已知涉及：
+
+- **tts2**（Breeze-TTS-2）：已实测，并发吞吐 −90%；
+- **Drama3**：我在 A1 里把 stage1 显式改成 v2，等于同样迁移；**A1 目前只验了
+  "启动 + 单流 3.19s"，没有验并发**。按 tts2 的前车之鉴，Drama3 也必须补并发用例，
+  否则可能同样是"单流看着正常、并发塌掉"。
+
+### 结论
+
+tts2 **不能在新基座上上线**，除非：
+(a) 上游把 Breeze codec 的批处理补到 MRv2；或
+(b) 我们为 tts2 保留 V1（与"V1 已删除"冲突，需要单独维护）；或
+(c) 用多副本横向扩展补偿单副本 1/10 的吞吐（成本上不划算，且要重测 conc 曲线）。
