@@ -899,3 +899,34 @@ Drama 3 的实际吞吐表现良好，**不构成上线顾虑**。
 - 不带 seed 的生产流量：**无回归，反而 +13%**；
 - 带 seed 的请求：升级后被独占隔离（旧镜像不会），这是上游 #9937 的有意设计；
 - 网关不注入 seed（已核代码），gpustack 不碰请求体 → **只要客户端不传 seed，升级无影响**。
+
+## 补齐最后一块：qwen-image-pro（vLLMOmni，现网 3 副本）
+
+按 GPUStack `model_instances` 查询，**vLLMOmni 且副本 ≥1 的模型只有 6 个**：
+
+| 模型 | 副本 | 验证状态 |
+| --- | --- | --- |
+| minimax-music3 | 5 | ✅ 单流 + 并发 + 逐位一致 |
+| minimax-h3-ref2va | 4 | ✅ 单流 + 显存 6 轮 + PSNR 47.32 |
+| **qwen-image-pro** | 3 | ✅ 本节新增 |
+| minimax-h3-image | 3 | ✅ 单流 + 逐位一致 |
+| minimax-h3-fl2va | 3 | ✅ 单流 + PSNR 34.64 / 目视 |
+| tts2 | 1 | ✅ 单流 + 并发（热态 21.0x vs 现网 18.5x） |
+
+（`shieldgemma2`/`Zhongsen-Text-8b`/`relayvsr`/`music2`/`ace-step`/`qwen3guard` 不是 vLLMOmni，不在范围。）
+
+### qwen-image-pro 实测（同机 gpu40，同命令同 env，`Qwen-Image-2.1-Turbo`，ULYSSES=4）
+
+| | 旧镜像 | 新镜像 |
+| --- | --- | --- |
+| 热态耗时 | 2.737 s | **2.448 / 2.476 s（快约 10%）** |
+| sha256 | `c4baeda5…` | `d86fd236…` |
+| **PSNR** | — | **47.06 dB**（R 45.29 / G 45.00 / B 47.56） |
+| **SSIM** | — | **0.9964** |
+
+数值不同（基座漂移），但 **PSNR 47.06 dB ≥ 45 dB 门限，通过**。
+
+### 结论
+
+**vLLMOmni 现网在跑的 6 个模型（19 个副本）全部验证完毕，没有性能回归。**
+唯一的共同偏差是基座 0.33→0.34 带来的数值漂移，已用 PSNR 口径验收（均 ≥45 dB 或目视无结构差异）。
