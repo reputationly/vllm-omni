@@ -534,3 +534,38 @@ if (default_fps is not None and "preencode_mp4" not in gen_params.extra_args
   （与 worker 预编码开启后编码点从服务端移到 worker 吻合）；
 - **fl2va 的 decode +2.06 s（+33%）值得单独关注**：它被 denoise 的收益掩盖了，
   若业务对 decode 段敏感或该段随分辨率放大，需要进一步定位。
+
+## tts2 回归：落在 stage1（codec），且上游同期仍在滚动修复 MRv2 音频传输
+
+复现并取日志（新镜像，conc16，wall 12.163 s / 3.58x）：
+
+- **stage1**（`qwen3_tts_code2wav` 的 `segment rho` 每请求一条）时间戳为
+  `:52 :53 :54 :54 :55 :56 :57 :57 :58 :59 :00 :00 :01 :04 :05 :06` —— **约每秒一条，
+  16 条铺开 14 秒**，与 12.16 s 的总墙钟吻合，说明**瓶颈在 stage1 且是一条一条处理**；
+- stage0 没有每请求日志，只有启动/预热行，无法从日志判定其批处理行为。
+
+结合"基线同条件 16 条只要 1.35 s"可知基线必然是把 16 条**成批**送进 codec 的，
+所以差异确实在 stage1 的成批能力上，而不是日志噪声。
+
+### 上游状态
+
+这 546 个提交窗口里，上游对这条链路在持续打补丁，说明它本身还在收敛：
+
+- `ec1c4c131 [Bugfix][Breeze-TTS-2] Run Breeze stage 0 on Model Runner V2 (#10399)`
+  —— 正是把 Breeze 推上 MRv2 的那一笔；
+- `bfc4eed9c [Bugfix] Restore MRv2 transport across audio pipelines (#10721)`
+- `8eb856507 [Bugfix] Capture Qwen3-Omni/Qwen3-TTS Code2Wav graphs after load … (#10593)`
+- `aaa43866d [Bugfix][ROCm] Warm Qwen3-TTS eager decoder shapes before readiness (#11111)`
+
+也就是说"MRv2 下音频/Code2Wav 的批处理与图捕获"在上游仍处于修复中，
+我们这一版落在"能跑但不成批"的中间状态。
+
+### 处理建议（按成本排序）
+
+1. **等上游**：跟踪上述 issue/PR，等 codec 在 MRv2 下恢复成批后重新同步。成本最低，
+   但 tts2 上不了这批镜像。
+2. **本仓保留 V1 给 tts2**：与上游"删 V1"方向相反，需要我们自己维护 V1 runner，
+   长期成本高。
+3. **多副本补偿**：单副本吞吐约 1/10，要 10 倍副本才持平现网，成本不可接受。
+
+**结论：这批镜像不含 tts2 上线能力。** 其余模型的结论不受影响。
