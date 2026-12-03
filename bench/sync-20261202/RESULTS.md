@@ -722,3 +722,48 @@ conc16 从 **35.5x 掉到 3.6x**（音频总量接近，47.76 vs 43.52，可直�
 
 两者都指向"新镜像在 conc8 下不再通过重叠获得收益"，但幅度在 −12% ~ +58% 之间，
 **取决于是否把基线多产出的音频算作有效功**。建议对外报"并发增益消失"而非具体百分比。
+
+## tts2 串行化的定位（TTFP 铁证 + 六个开关全试）
+
+### 用首字节时间(TTFP)区分"排队"还是"算得慢"
+
+同一请求体，测每个请求从发出到收到**第一块音频**的时间：
+
+| 并发 | BASE(V1) TTFP min/中位/max | NEW(MRv2) TTFP min/中位/max |
+| --- | --- | --- |
+| 1 | 0.715 / 0.715 / 0.715 | 0.744 / 0.744 / 0.744 |
+| 8 | 0.958 / 1.175 / 1.177 | 0.657 / 3.158 / 5.035 |
+| 16 | **0.900 / 1.347 / 1.356** | **0.657 / 5.661 / 10.037** |
+
+- **基线 conc16：16 个请求的首字节全部落在 0.90–1.36 s 的 0.46 s 窗口内** → 它们被**一起**
+  接纳并一起推进（批处理）。TTFP 比单流高（1.35 vs 0.72）正是"等批"的代价。
+- **新镜像 conc16：从 0.66 s 一路拖到 10.0 s，跨度 9.4 s** → 严格**一条一条**处理。
+
+这是本次定位里最干净的一组证据：不是"算得慢"，是**排队串行**。
+
+### 六个配置开关全部试过，均无效（且能确认生效的都确认了）
+
+| # | 开关 | 位置 | 是否确认生效 | 结果 |
+| --- | --- | --- | --- | --- |
+| 1 | `decode_batch_max_size` | stage `additional_config` | — | 3.58x 无变化 |
+| 2 | `decode_batch_max_size: 32` | `connectors.shm.extra` | 配置解析正常 | 3.50x 无变化 |
+| 3 | `connector_get_max_wait_first_chunk` 1000→3000 | `connectors.shm.extra` | 配置解析正常 | 3.59x 无变化 |
+| 4 | `generation_min_batch_size: 16` + `max_wait_ms: 200` | `connectors.shm.extra` | **日志确认** `Generation input coalescing: target batch=16, max wait=200.0` | 3.55x 无变化 |
+| 5 | `async_chunk: false` | 顶层 | 启动即失败 | `ValueError: Breeze requires async_chunk=True for its stateful codec stage` |
+| 6 | `ar_prefill_admission_min_batch: 16` + `max_wait_ms: 300` | stage0 `additional_config` | **日志确认** `Prefill admission batching` | 3.56/3.59x 无变化 |
+
+### 结论
+
+- **不是 stage1**：stage1 的攒批开关打开且确认生效，吞吐不变 → stage1 收不到成批输入；
+- **不是准入**：AR 准入批处理打开且确认生效，吞吐不变；
+- **不是流式开关**：Breeze 强制要求 `async_chunk=True`，无法退出该路径；
+- 因此：**MRv2 在这条"AR 流式分块 → codec"的路径上，把请求串行执行了**，
+  而 V1 会把它们放进同一批一起推进。当前可用的配置面里没有能让它重新并行的开关。
+
+### 给上游 issue 的核心证据（可直接引用）
+
+1. 同配置同机器：conc16 实时倍率 35.5x → 3.6x，单请求中位 1.33 s → 7.92 s；
+2. TTFP 分布：基线 0.90–1.36 s（成批） vs 新镜像 0.66–10.04 s（串行）；
+3. 已确认启用但无效的两个调度开关（`generation_min_batch_size`、`ar_prefill_admission_min_batch`）；
+4. 唯一变量是基座 0.33→0.34 与默认 runner v1→v2；配置两臂逐字节相同（除上游为 V2 调整的注释与窗口预算）；
+5. 数值仍逐位一致（seed 42），所以是纯调度行为差异，不是算子差异。
