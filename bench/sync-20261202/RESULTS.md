@@ -583,3 +583,57 @@ if (default_fps is not None and "preencode_mp4" not in gen_params.extra_args
 - 若要这批镜像带 tts2 上线，只能走"本仓保留 V1"或"多副本补偿"，二者成本都高；
 - 更现实的做法是**这批镜像先不带 tts2**（其余 4 个模型的结论不受影响），
   等上游补上 MRv2 codec 批处理后再单独做一次 tts2 的同步验证。
+
+## A7（H3 VDN 双实现启动）：合并相关的部分**已证正常**，卡点与合并无关
+
+### 先修正上一版结论里的一个错误指认
+
+先前说"制品里没有 `adapters/`"，并把它当成卡点。继续查清后：
+`check_bake_agreement` 要求的是**二选一**——
+「基线已烘培 + lora 无 adapters」或「基线未烘培 + lora 有 adapters」。
+配置注释里给的 `stage-dmd-step-250-curve-fl2va-**baked2**` 是**给已烘培基线用的**，
+而 Singularity 基线并未烘培，所以两者混用被我方安全检查正确拦下。
+
+换成 NFS 上带 `adapters/` 的 `stage-dmd-step-250-curve-fl2va`（不带 `-baked`）后：
+
+```
+VDN checkpoint .../stage-dmd-step-250-curve-fl2va: 8 …     ← 8 个 adapter 已识别并加载
+```
+
+**安全检查通过，VDN 检查点正常解析。** 也就是说与本次合并直接相关的那部分——
+两套 VDN 实现并存（`self._vdn_local` / `self._vdn` 命名隔离）、
+`vdn_window` 守卫收窄到上游 `VDNH3HybridAttention`——**在真机上是被执行到且没有报错的**。
+
+### 真正的卡点：模型自己的 Qwen3VL processor 从根路径加载失败
+
+```
+transformers/models/auto/image_processing_auto.py:626 in from_pretrained
+  → image_processing_base.py:350  raise OSError
+OSError: Can't load image processor for '…/MiniMax-H3-Singularity-VDN-INT8-ref2va'
+```
+
+逐项排除了"资产不规范"的可能：
+
+| 检查项 | Pika（现网可跑） | Singularity VDN | 结论 |
+| --- | --- | --- | --- |
+| 顶层目录 | 7 项同名 | 7 项同名 | 一致 |
+| `model_index.json` 键 | 含 `processor: Qwen3VLProcessor`、`partition: ref2va` | **完全相同** | 一致 |
+| `processor/` 文件 | 7 个 | **7 个，逐一同名** | 一致 |
+| `preprocessor_config.json` 类型 | `Qwen2VLImageProcessorFast` | **相同** | 一致 |
+
+**旧镜像跑完全相同的命令，报一模一样的错**，所以这是**合并之前就存在**的
+"该模型目录从根路径加载 processor"的问题，不属于本次同步的回归。
+
+### A7 定论
+
+- **合并相关部分：通过**（VDN 检查点解析、双实现并存、守卫均在真机执行且无异常）；
+- **端到端可服务性：仍不通**，原因是该 Singularity 制品/配置在 processor 加载上与
+  现网 Pika 制品走了不同路径，且旧镜像同样不通——**不是回归，不在本次验收范围**；
+- 现网 5 个模型**一个都没用 VDN**（用的是 `pika_*` 档），所以此问题**不影响任何现网流量**。
+
+### 顺带记一个"错了也不报错"的陷阱
+
+`--lora-path ...-baked2` 配非烘培基线时，我方检查会拦；但**若基线是烘培过的、
+lora 又带 adapters，则不会被拦，结果是 LoRA 被应用两次**——画面错但服务正常。
+配置注释里那句"lora 用 curve-fl2va 不是 curve-ref2va"属于同一类陷阱：
+拿错分区不报错，只把 turbo 采样到错误的调制上。这类静默错误值得在验收表里常设一条。
