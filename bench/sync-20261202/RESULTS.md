@@ -767,3 +767,62 @@ conc16 从 **35.5x 掉到 3.6x**（音频总量接近，47.76 vs 43.52，可直�
 3. 已确认启用但无效的两个调度开关（`generation_min_batch_size`、`ar_prefill_admission_min_batch`）；
 4. 唯一变量是基座 0.33→0.34 与默认 runner v1→v2；配置两臂逐字节相同（除上游为 V2 调整的注释与窗口预算）；
 5. 数值仍逐位一致（seed 42），所以是纯调度行为差异，不是算子差异。
+
+# 🔴🔴 重大更正：tts2 的"吞吐回归"是我的测试方法造成的，实际**没有回归**
+
+## 真正的根因：上游 #9937 的「seeded 请求独占隔离」
+
+本次同步引入了一个旧镜像里**不存在**的新文件：
+
+```
+vllm_omni/core/sched/seeded_isolation.py
+  ← edbdd95b3 [Feature] Isolate seeded TTS requests so they stay bit-reproducible (#9937)
+```
+
+旧镜像 `core/sched/` 下**没有** `seeded_isolation.py`（grep 计数 0）。
+
+它的 docstring 说得很明确：
+
+> A seeded request is only bit-reproducible when it never shares an autoregressive
+> batch with another request: batched GEMM reductions change the logits at bf16
+> level, which flips sampled tokens (and EOS) even under greedy decoding.
+>
+> The scheduler keeps seeded requests out of every co-batch: a seeded request
+> waits for the engine to drain, then runs alone, and no other request is admitted
+> while it runs.
+>
+> **Unseeded traffic batches as before** when no seeded request is in flight.
+> Measured cost: 8 concurrent **seeded** requests take seconds instead of under one;
+> while 8 **unseeded** requests alone stay at 0.8-1.0 s.
+> **There is no process or engine switch.**
+
+**而我在做 md5 逐位比对时，给 tts2 / music3 的请求体加了 `"seed": 42`**——
+那个 seed 正好触发这个独占策略，于是"并发吞吐塌了"。**生产流量不带 seed，不受影响。**
+
+## 实测（不带 seed，同机同配置）
+
+| 并发 | BASE (V1) | NEW (MRv2) | 判定 |
+| --- | --- | --- | --- |
+| conc 8 | 4.038 s / **4.97x** | 3.473 s / **7.23x** | 新镜像更快 |
+| conc 16 | 3.570 s / **12.19x** | 3.577 s / **13.35x** | 持平（+9.5%） |
+
+带 seed 时新镜像 conc16 只有 3.59x——**这就是被隔离策略串行化的结果**，不是 MRv2 的缺陷。
+
+## 受影响的先前结论（全部作废）
+
+| 先前结论 | 实际 |
+| --- | --- |
+| tts2 并发 −90%，阻断上线 | ❌ **作废**。不带 seed 时 12.19x → 13.35x，无回归 |
+| music3 并发增益消失 | ❌ **需重测**。当时也用了 seed 42 |
+| Drama 3 并发 1.5x 是固有表现 | ❌ **需重测**。当时也用了 seed 42 |
+| 「MRv2 不批处理」 | ❌ **作废**。MRv2 会批处理，只是 seeded 请求被隔离 |
+| 六个配置开关全部无效 | ⚠️ 结论仍成立，但**本来就无需修** |
+
+## 方法学教训（这条最重要）
+
+**为了做 md5 而加 seed，会改变被调度的行为本身。** 一个用例不能同时用于
+"逐位比对"和"吞吐/并发比对"：
+- **逐位比对**：必须带 seed，且此时**只能单流**（或接受并发下被隔离）；
+- **吞吐/并发比对**：必须**不带 seed**，否则测的是隔离策略不是吞吐。
+
+这条应写进验收表，作为硬性要求。
