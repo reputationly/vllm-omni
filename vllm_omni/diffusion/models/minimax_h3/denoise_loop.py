@@ -874,6 +874,10 @@ def minimax_h3_denoise_loop(
                     device=device,
                 )
                 positive = base
+                # `two_time` is a property of the partition, not of `positive`; without it the
+                # post-switch steps stop handing the interval endpoint to the two-time embedder,
+                # which raises mid-run (after several steps of GPU work are already spent).
+                base.two_time = two_time
                 video_rows = switched
                 adapter.branch = base
                 adapter.rows = (switched, audio_rows)

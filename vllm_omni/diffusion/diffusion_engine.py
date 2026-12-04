@@ -99,16 +99,12 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# TODO(merge-decision): upstream renamed this knob to
-# VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT (no _S suffix). Our production H3 deploy
-# scripts and ops docs (tools/minimax_h3_turbo/*.sh,
-# docs/实验报告/MiniMax-H3-*) all still set VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S to
-# 7200-14400s — that override fixed a real incident ("大分辨率必超时"). Kept
-# our env var name here so those existing overrides keep working; brought back
-# to the user to decide whether to do a coordinated rename across scripts/docs
-# (and, critically, any live GPUStack deploy-config env not visible from this
-# checkout) to converge on upstream's name.
-_ASYNC_OUTPUT_TIMEOUT_ENV = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S"
+# Upstream's documented name wins; the fork's `_S` spelling stays readable because every
+# existing H3 deploy config, GPUStack env and handover script sets `_S` (and that override
+# fixed a real "large-resolution always times out" incident). Reading both means those
+# overrides keep working while the documented name finally does something.
+_ASYNC_OUTPUT_TIMEOUT_ENV = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT"
+_ASYNC_OUTPUT_TIMEOUT_ENV_LEGACY = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S"
 _ASYNC_OUTPUT_TIMEOUT_DEFAULT = 600.0  # seconds
 
 
@@ -130,14 +126,20 @@ def _async_output_timeout() -> float:
     environment must not start failing generations.
     """
     raw = os.environ.get(_ASYNC_OUTPUT_TIMEOUT_ENV)
+    source = _ASYNC_OUTPUT_TIMEOUT_ENV
+    if raw is None:
+        raw = os.environ.get(_ASYNC_OUTPUT_TIMEOUT_ENV_LEGACY)
+        source = _ASYNC_OUTPUT_TIMEOUT_ENV_LEGACY
     if raw is None:
         return _ASYNC_OUTPUT_TIMEOUT_DEFAULT
+    # Name the variable the value actually came from: an operator who only set the legacy
+    # spelling and fat-fingered it must not be sent looking at the other name.
     try:
         timeout = float(raw)
     except ValueError:
         logger.warning_once(
             "Ignoring %s=%r: not a number. Using the default %.1fs.",
-            _ASYNC_OUTPUT_TIMEOUT_ENV,
+            source,
             raw,
             _ASYNC_OUTPUT_TIMEOUT_DEFAULT,
         )
@@ -145,7 +147,7 @@ def _async_output_timeout() -> float:
     if timeout <= 0:
         logger.warning_once(
             "Ignoring %s=%r: must be positive. Using the default %.1fs.",
-            _ASYNC_OUTPUT_TIMEOUT_ENV,
+            source,
             raw,
             _ASYNC_OUTPUT_TIMEOUT_DEFAULT,
         )

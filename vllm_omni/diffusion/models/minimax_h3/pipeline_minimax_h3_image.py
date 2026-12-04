@@ -1003,7 +1003,7 @@ class MiniMaxH3ImagePipeline(
         )
         if reference_kv_state is not None:
             branch.static_kwargs["reference_kv_state"] = reference_kv_state
-        # Upstream #?? refined-text reuse: only meaningful without reference grids,
+        # Upstream #10243 refined-text reuse: only meaningful without reference grids,
         # and only under eval/no_grad (it memoises per-request tensors).
         refined_text = None
         if self._reuse_refined_text and not grids:

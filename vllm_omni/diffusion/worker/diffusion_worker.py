@@ -2245,7 +2245,6 @@ class WorkerProc:
             return None, False
 
         result = None
-        rpc_exception: Exception | None = None
         status: dict[str, Any] = {
             "rank": self.gpu_id,
             "ok": True,
@@ -2265,7 +2264,6 @@ class WorkerProc:
                 result = self.worker.execute_method(method, *args, **kwargs)
         except Exception as e:
             logger.error(f"Error executing RPC: {e}", exc_info=True)
-            rpc_exception = e
             client_status, client_type = client_error_metadata(e)
             status.update(
                 {
@@ -2304,23 +2302,16 @@ class WorkerProc:
                 )
             return None, False
 
-        if rpc_exception is not None:
-            raise rpc_exception
-        # Non-reply ranks still execute collectives and the full forward, but
-        # their result is not observable by the caller.  Do not retain a large
-        # CPU output in the busy-loop frame until the next RPC finishes.
+        # Non-reply ranks still execute collectives and the full forward, but their result is
+        # not observable by the caller. Do not hand it back: the busy loop binds it to a local
+        # that stays alive until the next request overwrites it, so a device-resident output --
+        # for diffusion, an entire decoded video -- would occupy accelerator memory for the
+        # whole idle period on every rank that did not produce the reply. The
+        # `collect_rank_status` branch above already returns None here.
         if not should_reply:
             return None, False
         if isinstance(result, dict) and wave_id is not None:
             result["wave_id"] = wave_id
-        if not should_reply:
-            # A rank that will not reply must not hand the result back: the busy
-            # loop binds it to a local that stays alive until the next request
-            # overwrites it, so a device-resident output -- for diffusion, an
-            # entire decoded video -- would occupy accelerator memory for the
-            # whole idle period on every rank that did not produce the reply.
-            # The `collect_rank_status` branch above already returns None here.
-            return None, False
         return result, should_reply
 
     def recv_message(self) -> Any:

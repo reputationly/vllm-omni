@@ -782,6 +782,9 @@ class TestGPUInt8Smoke:
         expected = (qx.float() @ qweight.float().t()) * x_scale * scale.t()
         torch.testing.assert_close(output, expected.reshape(2, 16, 128).to(output.dtype), rtol=1e-2, atol=1e-2)
 
+    # W8A16 raises NotImplementedError off CUDA (int8_config.py: "supported only on CUDA"),
+    # but the enclosing class runs under @gpu_available on ROCm too.
+    @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="W8A16 is implemented for CUDA only")
     def test_real_cuda_int8_weight_only_apply_forward(self):
         """W8A16 keeps BF16 activations and matches dequantized BF16 linear."""
         from vllm_omni.quantization.int8_config import DiffusionInt8Config, Int8WeightOnlyLinearMethod

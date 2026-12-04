@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """``_run_video_task_job``（``POST /v1/tasks/video/`` 的后台任务）对
-``generate_video_bytes`` 返回形状的兼容性。
+``generate_video_bytes`` 返回值的处理。
 
-上游 #4728 让 ``generate_video_bytes`` 多回一个 ``video_metadata``（5 元组），这条 fork
-独有的任务路径还按 4 个解包：视频生成完之后抛 ``too many values to unpack (expected 4)``，
-任务报失败、结果被丢掉。这里钉住 4 元组和 5 元组都能落盘并标成 COMPLETED。
+上游把返回值改成了 ``EncodedVideoResult`` 数据类。解包形状对不上时不会当场报错，而是
+**在 diffusion 跑完之后**才抛（原本是 ``too many values to unpack``，数据类那次是
+``object of type 'EncodedVideoResult' has no len()``），任务被标成失败、整趟 GPU 白跑。
+这里钉住：数据类（带/不带 ``video_metadata``）都能落盘并标成 COMPLETED，
+以及喂进元组这种旧形状时会抛一个点名的 ``TypeError`` 而不是静默猜。
 """
 
 import asyncio
@@ -16,6 +18,7 @@ import pytest
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.openai.protocol.audio_tasks import AudioTaskResponse, AudioTaskStatus
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
+from vllm_omni.entrypoints.openai.serving_video import EncodedVideoResult
 from vllm_omni.entrypoints.openai.stores import AUDIO_TASK_STORE
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -33,13 +36,18 @@ class _FakeHandler:
 @pytest.mark.parametrize(
     "result",
     [
-        (b"mp4-bytes", {"diffusion": 1.0}, 0.0, None),
-        (b"mp4-bytes", {"diffusion": 1.0}, 0.0, None, {"fps": 24}),
+        EncodedVideoResult(video_bytes=b"mp4-bytes", stage_durations={"diffusion": 1.0}, peak_memory_mb=0.0),
+        EncodedVideoResult(
+            video_bytes=b"mp4-bytes",
+            stage_durations={"diffusion": 1.0},
+            peak_memory_mb=0.0,
+            video_metadata={"fps": 24},
+        ),
     ],
-    ids=["four-tuple", "five-tuple-with-metadata"],
+    ids=["no-video-metadata", "with-video-metadata"],
 )
 def test_video_task_job_persists_output_for_both_result_shapes(tmp_path, result):
-    task_id = f"video-task-{len(result)}"
+    task_id = f"video-task-{'meta' if result.video_metadata else 'plain'}"
     out = tmp_path / "out.mp4"
 
     async def run():
@@ -114,7 +122,7 @@ def test_video_task_job_drops_page_cache_on_success(tmp_path, monkeypatch):
     calls = _record_drops(monkeypatch)
 
     job, out = _run_job(
-        _FakeHandler((b"mp4-bytes", {}, 0.0, None)),
+        _FakeHandler(EncodedVideoResult(video_bytes=b"mp4-bytes", stage_durations={}, peak_memory_mb=0.0)),
         tmp_path,
         "video-task-drop-ok",
         image_paths=[str(inp)],
@@ -142,7 +150,11 @@ def test_video_task_job_no_drop_when_disabled(tmp_path, monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_DROP_REQUEST_FILE_CACHE", raising=False)
     calls = _record_drops(monkeypatch)
 
-    job, _ = _run_job(_FakeHandler((b"mp4-bytes", {}, 0.0, None)), tmp_path, "video-task-drop-off")
+    job, _ = _run_job(
+        _FakeHandler(EncodedVideoResult(video_bytes=b"mp4-bytes", stage_durations={}, peak_memory_mb=0.0)),
+        tmp_path,
+        "video-task-drop-off",
+    )
 
     assert job.status is AudioTaskStatus.COMPLETED, job.error
     assert calls == []

@@ -1439,11 +1439,17 @@ def test_unpack_video_generation_result_accepts_upstream_dataclass() -> None:
     assert metadata == {"fps": 24}
 
 
-def test_unpack_video_generation_result_keeps_legacy_tuple_form() -> None:
+def test_unpack_video_generation_result_rejects_non_dataclass_shapes() -> None:
+    """A shape mismatch must fail loudly *and* name the producer.
+
+    Nothing returns a tuple any more, and silently accepting one would hide a real producer
+    change. The check has to raise here rather than later, because this runs after the
+    diffusion pass has already been paid for.
+    """
     from vllm_omni.entrypoints.openai.video.generation.helpers import _unpack_video_generation_result
 
-    five = (b"mp4", {"decode": 0.5}, 1.25, None, {"fps": 30})
-    assert _unpack_video_generation_result(five) == (b"mp4", {"decode": 0.5}, 1.25, None, {"fps": 30})
+    with pytest.raises(TypeError, match="must return EncodedVideoResult"):
+        _unpack_video_generation_result((b"mp4", {"decode": 0.5}, 1.25, None, {"fps": 30}))
 
-    four = (b"mp4", {"decode": 0.5}, 1.25, None)
-    assert _unpack_video_generation_result(four) == (b"mp4", {"decode": 0.5}, 1.25, None, {})
+    with pytest.raises(TypeError, match="tuple"):
+        _unpack_video_generation_result((b"mp4", {"decode": 0.5}, 1.25, None))

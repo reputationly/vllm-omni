@@ -5420,7 +5420,13 @@ class MiniMaxH3Pipeline(
                 window_text = [(hidden, tags)]
                 for index, prompt in enumerate(prompts[1:], start=2):
                     logger.info("MiniMax H3 encoding continuation prompt %d/%d", index, len(prompts))
-                    window_text.append(self.encode_prompt(replace(prepared, prompt=prompt) if rank == 0 else None))
+                    # Later windows carry no keyframes, so their prompt must be encoded on the
+                    # text-only presentation (`later_prepared`), not on the first window's
+                    # `prepared`. Encoding with images still attached tells the model about a
+                    # picture the window does not have and breaks the join (upstream #11167).
+                    window_text.append(
+                        self.encode_prompt(replace(later_prepared, prompt=prompt) if rank == 0 else None)
+                    )
             elif later_text is not None:
                 window_text = [(hidden, tags), *([later_text] * text_only_windows)]
             report_phase(PHASE_ENCODE)

@@ -888,18 +888,22 @@ class MiniMaxH3MLP(nn.Module):
     def _fuse_fc1_swiglu(self, x: torch.Tensor) -> bool:
         """Whether to run the MLP through upstream's fused fc1+SwiGLU kernel.
 
-        **Opt-in, default off** (fork decision, sync 2026-12-02). The fused kernel
-        changes the arithmetic -- it is not bit-identical to ``fc1 -> act_fn`` --
-        and it also costs measurable peak memory. Measured on the A100-40G
-        h3-ref2va profile against the released image:
+        **Opt-in, default off** (fork decision, sync 2026-12-02). Measured on the A100-40G
+        h3-ref2va profile, fused vs unfused on the same image and machine:
 
-        * same seed, same request: fused produces a different MP4 sha256
-          (``89ef85fb…`` vs the released image's ``403f0468…``), so the fork's
-          seed contract (§5.3) no longer holds;
-        * peak memory +~0.2 GiB per GPU versus the row-chunked path.
+        * the fused kernel is **bit-identical** -- same seed, same request, same MP4 sha256
+          (an earlier note here claimed the opposite; the retest disproved it);
+        * about **2.5% faster** (82.5 s vs 84.7 s warm);
+        * about **+0.2 GiB peak per GPU** versus the row-chunked path.
 
-        Enable it per deployment with ``VLLM_OMNI_H3_FUSE_FC1_SWIGLU=1`` once a
-        quality A/B has signed off on the changed numerics.
+        So this is a speed-for-memory trade, not a numerics trade. It stays off by default
+        because the win is small next to the memory cost on a 40 GiB card; enable it per
+        deployment with ``VLLM_OMNI_H3_FUSE_FC1_SWIGLU=1``.
+
+        Scope note: this switch covers **only** the fc1+SwiGLU half of upstream #10858. The
+        other half -- the block-boundary gate+norm1 fusion driven by ``defer_gate`` in
+        ``minimax_h3_transformer.py`` -- has no switch and stays on regardless. Do not read
+        the flag as "we reverted #10858".
         """
         if os.getenv(FUSE_FC1_SWIGLU_ENV, "0") != "1":
             return False

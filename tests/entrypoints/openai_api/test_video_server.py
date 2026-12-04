@@ -5156,3 +5156,57 @@ def test_video_routes_inherit_engine_defaults(test_client, mocker: MockerFixture
         assert params.extra_args["stage_default"] == "keep"
         params.extra_args["stage_default"] = "mutated"
     assert defaults.extra_args == {"stage_default": "keep"}
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expect_worker_mp4"),
+    [
+        ({}, True),
+        # The worker pre-encode path returns finished bytes, so the server-side delivery pass
+        # would never run: a delivery tier must fall back to the server-side encode.
+        ({"delivery_short_edge": 1080}, False),
+        # `resolve_delivery` returns None without a short edge, so sharpen alone is a no-op and
+        # must not cost the fast path.
+        ({"delivery_sharpen": 0.5}, True),
+    ],
+)
+def test_preencode_yields_to_delivery_short_edge(mocker: MockerFixture, request_fields, expect_worker_mp4):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    frames = np.zeros((6, 24, 32, 3), dtype=np.uint8)
+    captured = {}
+
+    async def fake_run_generation(prompt, gen_params, request_id, **kwargs):
+        captured["extra_args"] = dict(gen_params.extra_args)
+        if gen_params.extra_args.get("preencode_mp4"):
+            video = mux_video_audio_bytes(frames, fps=24, video_codec_options={"preset": "ultrafast"})
+        else:
+            video = frames
+        return MockVideoResult([video], multimodal_output={"video": [video], "metadata": {"video": {"fps": 24.0}}})
+
+    mocker.patch.object(handler, "_run_generation", side_effect=fake_run_generation)
+    try:
+        asyncio.run(handler.generate_video_bytes(VideoGenerationRequest(prompt="test", **request_fields), "delivery"))
+        extra = captured["extra_args"]
+        assert bool(extra.get("preencode_mp4")) is expect_worker_mp4
+        if expect_worker_mp4:
+            # The worker's own default is `ultrafast`; the fork's profile has to be handed over
+            # explicitly or the delivered bitrate roughly triples.
+            assert extra["video_codec_options"]["preset"] == "veryfast"
+    finally:
+        handler.shutdown()
+
+
+def test_preencode_rejects_explicit_delivery_conflict_before_generation():
+    engine = FakeAsyncOmni()
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(prompt="test", delivery_short_edge=1080, extra_params={"preencode_mp4": True})
+    try:
+        with pytest.raises(HTTPException, match="delivery_short_edge") as exc:
+            asyncio.run(handler.generate_video_bytes(request, "delivery-conflict"))
+        assert exc.value.status_code == 400
+        assert engine.captured_prompt is None
+    finally:
+        handler.shutdown()

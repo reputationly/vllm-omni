@@ -34,11 +34,16 @@ def test_the_default_is_the_directory_the_resolver_already_falls_through_to():
     If these two ever diverge, the base default stops being a no-op and starts
     being a policy, which is exactly what this file exists to prevent.
     """
+    from pathlib import Path
+
+    import vllm_omni
     from vllm_omni.config.stage_config import _DEPLOY_DIR
-    from vllm_omni.entrypoints.utils import PROJECT_ROOT
     from vllm_omni.platforms.interface import OmniPlatform
 
-    assert PROJECT_ROOT / OmniPlatform.get_default_stage_config_path() == _DEPLOY_DIR
+    # Read the package root from the package itself: `vllm_omni.entrypoints.utils.PROJECT_ROOT`
+    # no longer exists, so importing it here made this test error out before asserting anything.
+    package_root = Path(vllm_omni.__file__).resolve().parent
+    assert package_root / OmniPlatform.get_default_stage_config_path() == _DEPLOY_DIR
 
 
 def test_every_shipped_platform_still_states_its_own():

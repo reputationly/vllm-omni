@@ -755,6 +755,16 @@ class OmniOpenAIServingVideo:
                 detail=f"Unsupported video encoder backend: {video_encoder_backend}",
             )
 
+        # Fork: the delivery-side upscale/sharpen pass runs inside the *server-side* encoder.
+        # The worker pre-encode path returns finished MP4 bytes, so nothing downstream can apply
+        # a delivery tier any more -- auto-enabling pre-encode for such a request would silently
+        # ship the model's raw canvas instead of the tier the caller asked for. Fall back to the
+        # server-side encode; an explicit preencode_mp4 + delivery request is rejected below.
+        #
+        # Only `delivery_short_edge` counts: `resolve_delivery` returns None when the short edge
+        # is absent, so a lone `delivery_sharpen` is a no-op and must not cost the fast path.
+        delivery_requested = request.delivery_short_edge is not None
+
         default_fps = self.preencode_mp4_default_fps
         if (
             default_fps is not None
@@ -763,8 +773,13 @@ class OmniOpenAIServingVideo:
             # The worker muxes at the model's native rate and never hands frames to interpolation.
             and not gen_params.enable_frame_interpolation
             and (not fps_provided or vp.fps == default_fps)
+            and not delivery_requested
         ):
             gen_params.extra_args["preencode_mp4"] = True
+            # The worker's own encoder default is `ultrafast`, which drops CABAC/8x8dct and
+            # roughly triples the bitrate. Keep the fork's `veryfast` profile unless the caller
+            # picked codec options explicitly.
+            gen_params.extra_args.setdefault("video_codec_options", {"preset": "veryfast", "threads": "0"})
         if gen_params.extra_args.get("preencode_mp4"):
             if video_encoder_backend == "ffmpeg":
                 raise HTTPException(
@@ -775,6 +790,15 @@ class OmniOpenAIServingVideo:
                 raise HTTPException(
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="preencode_mp4 cannot be combined with enable_frame_interpolation.",
+                )
+            if delivery_requested:
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST.value,
+                    detail=(
+                        "preencode_mp4 cannot be combined with delivery_short_edge: the worker encodes "
+                        "on device and the server-side delivery pass never runs. Omit preencode_mp4 to "
+                        "get the requested delivery tier."
+                    ),
                 )
             if "preencode_batch_frames" in gen_params.extra_args:
                 try:

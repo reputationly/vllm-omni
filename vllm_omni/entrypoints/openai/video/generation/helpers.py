@@ -29,7 +29,7 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import suppress
 from http import HTTPStatus
 from numbers import Integral
@@ -394,43 +394,6 @@ async def _cleanup_video(video_id: str):
             logger.warning("Failed to cleanup partial video artifact '%s'", key)
 
 
-def _cleanup_video_references(
-    reference_video: ReferenceVideo | None,
-    reference_audio: ReferenceAudio | None,
-    request: VideoGenerationRequest,
-    latent_edit_input: LatentEditInput | None = None,
-) -> None:
-    """Delete the temp copies a multipart upload spooled to disk.
-
-    ONLY call this on references whose files WE created. It is not a no-op for
-    caller-owned files: the audio branch below falls back to deleting
-    ``reference_audio.path`` itself whenever ``cleanup_paths`` is empty, so
-    calling it on a path the caller handed us -- an NFS reference the facade
-    materialized, say -- erases that caller's file the first time a task runs.
-
-    That is why the JSON task path (``/v1/tasks/video/``) builds its reference
-    dataclasses with EMPTY ``cleanup_paths`` and never calls this at all; see
-    ``_run_video_task_job``. If you are adding a fourth video surface, decide
-    which of the two you are before wiring cleanup up.
-    """
-    if reference_video is not None:
-        for path in reference_video.cleanup_paths:
-            if os.path.exists(path):
-                os.unlink(path)
-    if reference_audio is not None:
-        cleanup_paths = reference_audio.cleanup_paths or tuple(_reference_list(reference_audio.path))
-        for path in cleanup_paths:
-            if os.path.exists(path):
-                os.unlink(path)
-    for path in request._control_reference_paths:
-        if os.path.exists(path):
-            os.unlink(path)
-    if latent_edit_input is not None:
-        for path in latent_edit_input.cleanup_paths:
-            if os.path.exists(path):
-                os.unlink(path)
-
-
 @dataclasses.dataclass
 class VideoRequestResources:
     """Temporary files owned by one request, never caller-supplied paths from extra_params.
@@ -459,37 +422,29 @@ class VideoRequestResources:
 def _unpack_video_generation_result(
     result: object,
 ) -> tuple[bytes, dict[str, float], float, VideoAction | None, dict[str, object]]:
-    """Normalise ``generate_video_bytes``'s return into the five fields a video job needs.
+    """Unpack ``generate_video_bytes``'s :class:`EncodedVideoResult` into the fields a job needs.
 
-    Upstream returns an :class:`~vllm_omni.entrypoints.openai.serving_video.EncodedVideoResult`
-    dataclass; this fork's older callers returned a bare 4- or 5-tuple. Accepting both is
-    not defensive padding: the mismatch only shows up *after* the diffusion run has
-    finished, so a shape change on either side turns every video request into a wasted
-    GPU pass plus a failed task (observed on the 2026-12-02 sync image, where ``len()``
-    on the dataclass raised ``TypeError: object of type 'EncodedVideoResult' has no len()``).
+    Every producer returns the dataclass, so there is no tuple fallback any more -- but the
+    shape is still checked explicitly. Getting it wrong here only surfaces *after* the
+    diffusion run has finished, which turns every video request into a wasted GPU pass plus a
+    failed task (that is exactly what ``TypeError: object of type 'EncodedVideoResult' has no
+    len()`` cost the 2026-12-02 sync image). A loud, named failure is worth more than a
+    best-effort guess.
     """
-    if hasattr(result, "video_bytes"):
-        raw_metadata = getattr(result, "video_metadata", None)
-        return (
-            cast(bytes, result.video_bytes),
-            cast(dict[str, float], getattr(result, "stage_durations", {})),
-            float(getattr(result, "peak_memory_mb", 0.0)),
-            cast(VideoAction | None, getattr(result, "action", None)),
-            {str(k): v for k, v in raw_metadata.items()} if isinstance(raw_metadata, dict) else {},
+    video_bytes = getattr(result, "video_bytes", None)
+    if video_bytes is None:
+        raise TypeError(
+            "generate_video_bytes must return EncodedVideoResult (with .video_bytes); got "
+            f"{type(result).__name__}. Fix the producer rather than unpacking a different shape "
+            "here: this runs after the diffusion pass has already been paid for."
         )
-    video_metadata: dict[str, object] = {}
-    if len(cast(Sequence[object], result)) == 5:
-        video_bytes, stage_durations, peak_memory_mb, action, raw_metadata = cast(Sequence[object], result)
-        if isinstance(raw_metadata, dict):
-            video_metadata = {str(key): value for key, value in raw_metadata.items()}
-    else:
-        video_bytes, stage_durations, peak_memory_mb, action = cast(Sequence[object], result)
+    raw_metadata = getattr(result, "video_metadata", None)
     return (
         cast(bytes, video_bytes),
-        cast(dict[str, float], stage_durations),
-        float(cast(float, peak_memory_mb)),
-        cast(VideoAction | None, action),
-        video_metadata,
+        cast(dict[str, float], getattr(result, "stage_durations", {})),
+        float(getattr(result, "peak_memory_mb", 0.0)),
+        cast(VideoAction | None, getattr(result, "action", None)),
+        {str(k): v for k, v in raw_metadata.items()} if isinstance(raw_metadata, dict) else {},
     )
 
 

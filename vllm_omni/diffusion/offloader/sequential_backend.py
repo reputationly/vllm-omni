@@ -246,7 +246,9 @@ class SequentialOffloadHook(ModelHook):
                 owner.data = cls._to_cpu_tensor(
                     owner,
                     non_blocking=non_blocking,
-                    pin_memory=pin_memory,
+                    # `pin`, not the raw flag: pinning is only valid when the platform reports
+                    # pinned memory available, and `torch.empty(pin_memory=True)` raises otherwise.
+                    pin_memory=pin,
                 )
             else:
                 cls._stash_cpu_home(owner)

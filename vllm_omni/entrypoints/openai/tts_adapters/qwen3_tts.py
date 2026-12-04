@@ -235,11 +235,14 @@ class Qwen3TTSAdapter(ARTTSAdapter):
     supports_incremental_input = True
     # Length limits return the generated audio with a truncation signal.
     reports_length_truncation = True
-    # Fork: keep terminal metrics on raw-audio and WebSocket streams too.
-    # `reports_length_truncation` only produces a signal where an accumulator
-    # exists, and `serving_speech` only builds one for those modes when this flag
-    # is set -- without it the length-finish detection silently disappears there.
-    validates_generation = True
+    # Fork note (sync 2026-12-02): the fork used to override `validate_generation` here to
+    # hard-fail a budget-induced truncation, and set `validates_generation = True` to get the
+    # accumulator that hook needs. Upstream replaced that design with
+    # `reports_length_truncation` above, and the override did not survive the merge -- so the
+    # flag alone only made raw-audio/WebSocket streams build an accumulator for a no-op hook
+    # (`_length_truncated`, which is what actually reports truncation, is only reached from the
+    # SSE and non-streaming paths). The flag is therefore dropped. Restore it together with the
+    # override if the hard-error behaviour is wanted back.
     stage_keys = frozenset({"qwen3_tts"})
     name = "qwen3_tts"
     text_commitment = TextCommitmentCapabilities(

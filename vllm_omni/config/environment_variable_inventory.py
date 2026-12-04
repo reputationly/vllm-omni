@@ -248,6 +248,21 @@ _MODEL_PROMOTE = (
     "H3_VAE_XEFMHA",
     # Wan2.2 S2V: =1 quantizes the audio injector with the DiT's quant config (default off).
     "VLLM_OMNI_S2V_QUANT_AUDIO_INJECTOR",
+    # Fork deployment knobs (sync 2026-12-02): set per deploy config.
+    "VLLM_OMNI_H3_ATTENTION_HEAD_CHUNKS",
+    "VLLM_OMNI_H3_EXPERIMENTAL_SHORT_EDGE",
+    "VLLM_OMNI_H3_FFN_CHUNKS",
+    "VLLM_OMNI_H3_FFN_ROW_THRESHOLD",
+    "VLLM_OMNI_H3_FL2VA_CANVAS_POLICY",
+    "VLLM_OMNI_H3_FUSE_FC1_SWIGLU",
+    "VLLM_OMNI_H3_OFFLOAD_COMPONENTS",
+    "VLLM_OMNI_H3_REF_VIDEO_NO_UPSCALE",
+    "VLLM_OMNI_HUNYUAN_IMAGE3_OFFLOAD_DIT_BEFORE_VAE",
+    "VLLM_OMNI_LTX2_OFFLOAD_DIT_BEFORE_VAE",
+    "VLLM_OMNI_LTX2_POSTPROCESS_FRAME_CHUNK",
+    "VLLM_OMNI_QWEN_IMAGE_21_CONDITION_BUDGET_MPX",
+    "VLLM_OMNI_VDN_ALLOW_UNTRAINED_TASKS",
+    "VLLM_OMNI_VDN_KV_GATHER_BUDGET_MB",
 )
 
 _MODEL_REQUEST_SCOPE = (
@@ -261,6 +276,8 @@ _MODEL_REQUEST_SCOPE = (
 _MODEL_EXTERNAL = (
     # The MiniMax H3 checkpoint controls compilation of its native decoder RoPE.
     "MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE",
+    # Provided by an external model checkout, not by this package.
+    "ROSVOT_SOURCE_DIR",
 )
 
 _MODEL_INTERNALIZE = (
@@ -281,6 +298,14 @@ _MODEL_INTERNALIZE = (
     "VLLM_OMNI_QWEN3_CODE2WAV_CUDAGRAPH_STATS_FILE",
     "VLLM_OMNI_QWEN3_CODE2WAV_CUDAGRAPH_STATS_LOG_EVERY",
     "VLLM_AURA_SENTENCE_TTS",
+    # Fork H3 diagnostics (sync 2026-12-02): debug escapes, not public API.
+    "VLLM_OMNI_H3_LATENT_SHA256_DIR",
+    "VLLM_OMNI_H3_LOG_FINAL_LATENT_SHA256",
+    "VLLM_OMNI_H3_LOG_RESIDENT_COMPONENTS",
+    "VLLM_OMNI_H3_LOG_STEP_MEMORY",
+    "VLLM_OMNI_H3_MEMORY_SNAPSHOT_DIR",
+    "VLLM_OMNI_H3_MEMORY_SNAPSHOT_STEP",
+    "VLLM_OMNI_H3_PARITY_DUMP_DIR",
 )
 
 _MODEL_DEPRECATE_REMOVE = (
@@ -338,6 +363,21 @@ _INTERNAL = (
     # Removed in vLLM v0.16.0. Omni reads it only to emit a migration warning;
     # it does not enable profiling or register /start_profile.
     "VLLM_TORCH_PROFILER_DIR",
+    # Fork operational knobs (sync 2026-12-02): set by ops, not yet documented.
+    # Audio task-queue limits live in the API server, not in a model, so they are not
+    # model-specific.
+    "VLLM_OMNI_AUDIO_MAX_QUEUE",
+    "VLLM_OMNI_AUDIO_MAX_TEXT_LEN",
+    "VLLM_OMNI_DROP_REQUEST_FILE_CACHE",
+    "VLLM_OMNI_DROP_WEIGHT_FILE_CACHE",
+    "VLLM_OMNI_OFFLOAD_DEBUG",
+    "VLLM_OMNI_USAGE_LOG",
+)
+_INTERNAL_DEPRECATE = (
+    # Fork spelling of the async-output timeout. Upstream documents the name without the
+    # suffix; the engine still reads this one as a fallback so existing GPUStack envs keep
+    # working. Remove once every deploy config and handover script has been migrated.
+    "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S",
 )
 
 _REDACTED = frozenset(
@@ -389,6 +429,11 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
     )
     add(_BENCHMARK_TRANSITIONAL, EnvironmentVariableCategory.BENCHMARK_TRANSITIONAL)
     add(_INTERNAL, EnvironmentVariableCategory.INTERNAL)
+    add(
+        _INTERNAL_DEPRECATE,
+        EnvironmentVariableCategory.INTERNAL,
+        ModelEnvironmentVariableDisposition.DEPRECATE_REMOVE,
+    )
     return MappingProxyType(dict(sorted(inventory.items())))
 
 

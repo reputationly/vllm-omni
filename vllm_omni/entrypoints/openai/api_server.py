@@ -4958,13 +4958,13 @@ async def _run_video_task_job(
     Mirrors ``_run_image_job``: the route resolved every handle while its HTTP
     request was alive, so this coroutine outlives it safely.
 
-    The reference dataclasses are built with EMPTY ``cleanup_paths`` and
-    ``_cleanup_video_references`` is deliberately never called here. Those inputs
-    are the facade's NFS files, not temp copies we made — and for audio the
-    cleanup helper falls back to deleting ``reference_audio.path`` itself when
-    ``cleanup_paths`` is empty, which would erase the caller's uploaded reference
-    the first time a task ran. The multipart path needs that helper because it
-    spools uploads to /tmp; this path materializes nothing.
+    The reference dataclasses are built with EMPTY ``cleanup_paths`` and no
+    reference cleanup is performed here. Those inputs are the facade's NFS files,
+    not temp copies we made — and a cleanup helper that falls back to deleting
+    ``reference_audio.path`` when ``cleanup_paths`` is empty would erase the
+    caller's uploaded reference the first time a task ran. The multipart path
+    spools uploads to /tmp and cleans those up itself; this path materializes
+    nothing, so it must not clean anything up either.
     """
     job = await AUDIO_TASK_STORE.get(task_id)
     if job is None:
@@ -4988,8 +4988,9 @@ async def _run_video_task_job(
             ReferenceAudio(path=audio_paths if len(audio_paths) > 1 else audio_paths[0]) if audio_paths else None
         )
 
-        # generate_video_bytes 从上游 #4728 起多回一个 video_metadata（5 元组）。直接按 4 个解包会在
-        # 视频已经生成完之后抛 ValueError，GPU 白跑一趟、任务报失败；统一走兼容 4/5 元组的解包。
+        # generate_video_bytes 返回 EncodedVideoResult 数据类。形状对不上时不会当场报错，而是
+        # 在视频已经生成完之后才抛，GPU 白跑一趟、任务报失败；统一走 _unpack_video_generation_result
+        # 取字段，形状不符时由它抛点名的 TypeError。
         video_bytes, _stage_durations, _peak_memory_mb, _action, _video_metadata = _unpack_video_generation_result(
             await handler.generate_video_bytes(
                 request,

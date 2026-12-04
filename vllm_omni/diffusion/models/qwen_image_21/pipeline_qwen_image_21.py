@@ -229,7 +229,8 @@ def _exclude_text_encoder_subtrees_from_quant(
         return config
     logger.warning(
         "Quantization config %s has neither ignored_layers nor skip_modules; the Qwen3-VL "
-        "vision tower and LM head cannot be excluded from quantization.",
+        "vision tower cannot be excluded from quantization. The LM head is deliberately left "
+        "quantized either way: this pipeline reads hidden states and discards the logits.",
         type(quant_config).__name__,
     )
     return quant_config
