@@ -11,11 +11,26 @@
 # set VLLM_OMNI_H3_REF_IMAGE_* on the container: stage env overrides those keys
 # anyway, and the rest would only diverge from the tested geometry.
 #
+#
+# REQUIRED for the "same seed -> bit-identical output" contract:
+#   TORCHINDUCTOR_CACHE_DIR=<persistent dir, namespaced by image digest>
+#     e.g. /nfs-models/.ti-cache/$(image sha8)
+# `diffusion_compile_granularity: regional` runs torch.compile, and inductor
+# re-autotunes in every new process.  Different kernel choices -> different
+# floating-point summation order -> visibly different video for this
+# few-step distilled model (measured: PSNR ~33 dB / SSIM 0.95 between two
+# processes of the same image and request).  Pointing the cache at a
+# persistent directory makes every process reuse the same compiled artifacts
+# and restores reproducibility; it costs nothing at steady state and actually
+# shortens the first request after a restart (ref2va 145s -> 130s,
+# fl2va 216s -> 162s).  Namespace the directory by image digest so a new
+# image never reuses stale kernels.
+#
 # Container env used with this profile in testing (pass it on the container,
 # not here): PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,
 # VLLM_OMNI_H3_VAE_REVERT_FRAME_CHUNK=8, VLLM_OMNI_H3_OFFLOAD_DIT_BEFORE_VAE=1,
 # VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200, VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S=7200,
-# VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200, VLLM_OMNI_INPUT_WAIT_TIMEOUT_S=0.
+# VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200, VLLM_OMNI_INPUT_WAIT_TIMEOUT_S=0, TORCHINDUCTOR_CACHE_DIR=<persistent dir>.
 pipeline: minimax_h3_dit
 async_chunk: false
 trust_remote_code: true
