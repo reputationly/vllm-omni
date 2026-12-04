@@ -456,49 +456,36 @@ class MiniMaxH3DenoiseBranch:
         x[0].index_copy_(0, self.img_pos_dev, video_rows)
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
-        if endpoint_pair is None and video_target_timesteps is None and audio_target_timesteps is None:
-            # Upstream fast path: no target timesteps means the schedule is uniform
-            # per step, so the dedup can be derived without materialising rows.
-            unique_timesteps, inverse_indices = self._unique_step_timesteps(
-                t_video=t_video,
-                t_audio=t_audio,
-                imgvid_cond_timestep=imgvid_cond_timestep,
-                audio_ref_cond_timestep=audio_ref_cond_timestep,
-            )
+        timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
+        self.fill_timesteps(
+            timesteps,
+            t_video=t_video,
+            t_audio=t_audio,
+            imgvid_cond_timestep=imgvid_cond_timestep,
+            audio_ref_cond_timestep=audio_ref_cond_timestep,
+            video_target_timesteps=video_target_timesteps,
+            audio_target_timesteps=audio_target_timesteps,
+        )
+        if endpoint_pair is None:
+            unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
             endpoint_timesteps = None
         else:
-            timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
-            self.fill_timesteps(
+            # Fork: HyperFlow two-time conditioning. Every step also hands the DiT
+            # the endpoint it is integrating towards, so the dedup has to pair
+            # (timestep, endpoint) rather than dedup the timestep alone.
+            endpoints = torch.empty_like(timesteps)
+            self.fill_endpoints(
+                endpoints,
                 timesteps,
-                t_video=t_video,
-                t_audio=t_audio,
-                imgvid_cond_timestep=imgvid_cond_timestep,
-                audio_ref_cond_timestep=audio_ref_cond_timestep,
+                r_video=endpoint_pair[0],
+                r_audio=endpoint_pair[1],
                 video_target_timesteps=video_target_timesteps,
                 audio_target_timesteps=audio_target_timesteps,
+                sigma_ratio=sigma_ratio,
+                video_cond_timestep=video_cond_timestep,
+                audio_cond_timestep=audio_cond_timestep,
             )
-            if endpoint_pair is None:
-                unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
-                endpoint_timesteps = None
-            else:
-                # Fork: HyperFlow two-time conditioning. Every step also hands the DiT
-                # the endpoint it is integrating towards, so the dedup has to pair
-                # (timestep, endpoint) rather than dedup the timestep alone.
-                endpoints = torch.empty_like(timesteps)
-                self.fill_endpoints(
-                    endpoints,
-                    timesteps,
-                    r_video=endpoint_pair[0],
-                    r_audio=endpoint_pair[1],
-                    video_target_timesteps=video_target_timesteps,
-                    audio_target_timesteps=audio_target_timesteps,
-                    sigma_ratio=sigma_ratio,
-                    video_cond_timestep=video_cond_timestep,
-                    audio_cond_timestep=audio_cond_timestep,
-                )
-                unique_timesteps, endpoint_timesteps, inverse_indices = minimax_h3_dedup_time_pairs(
-                    timesteps, endpoints
-                )
+            unique_timesteps, endpoint_timesteps, inverse_indices = minimax_h3_dedup_time_pairs(timesteps, endpoints)
         kwargs = {
             **self.static_kwargs,
             "x": x,
