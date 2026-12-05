@@ -1418,17 +1418,6 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             help="Maximum generated image size in pixels (height * width).",
         )
-        # Spatial alignment the deployed VAE requires. MiniMax-H3 (z-image VAE) rejects
-        # heights/widths that are not a multiple of 16, but only deep inside the denoise
-        # pass -- the caller then sees a task failure instead of a 400. Setting this on the
-        # deploy config moves the check to submit time. Opt-in: None keeps today's behaviour
-        # for every pipeline that has no such constraint.
-        omni_config_group.add_argument(
-            "--image-size-multiple",
-            default=None,
-            type=int,
-            help="Reject image width/height that are not a multiple of this value (0 disables).",
-        )
         # Diffusion model (mainly video generation models) streaming output mode
         omni_config_group.add_argument(
             "--diffusion-streaming-output",

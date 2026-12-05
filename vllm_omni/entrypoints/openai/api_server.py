@@ -2690,7 +2690,6 @@ async def generate_images(
                 width, height = parse_size(request.size)
                 app_state_args = getattr(raw_request.app.state, "args", None)
                 _check_max_generated_image_size(app_state_args, width, height)
-                _check_image_size_multiple(app_state_args, width, height)
                 extra_body["size"] = request.size
             if request.negative_prompt is not None:
                 extra_body["negative_prompt"] = request.negative_prompt
@@ -2803,7 +2802,6 @@ async def generate_images(
             prompt["width"] = width
         app_state_args = getattr(raw_request.app.state, "args", None)
         _check_max_generated_image_size(app_state_args, width, height)
-        _check_image_size_multiple(app_state_args, width, height)
 
         _update_if_not_none(gen_params, "width", width)
         _update_if_not_none(gen_params, "height", height)
@@ -4792,6 +4790,15 @@ async def _run_image_job(
         HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
     },
 )
+def _image_size_multiple_of(stage_configs: Any) -> int | None:
+    """Read ``image_size_multiple`` off the resolved stage configs (deploy YAML)."""
+    for cfg in stage_configs or ():
+        value = getattr(cfg, "image_size_multiple", None)
+        if value:
+            return int(value)
+    return None
+
+
 async def create_image_task(request: ImageTaskRequest, raw_request: Request) -> AudioTaskResponse:
     """Submit an asynchronous image generation / editing task.
 
@@ -4853,8 +4860,10 @@ async def create_image_task(request: ImageTaskRequest, raw_request: Request) -> 
     # Alignment is checked HERE for the same reason the size limit is: the pipeline only
     # discovers an unaligned canvas inside the denoise pass, so the task would fail after
     # burning GPU and the caller would see a failed task (a 500 at the gateway) rather
-    # than a 400 they can act on.
-    _check_image_size_multiple(app_state_args, width, height)
+    # than a 400 they can act on. The requirement is declared by the DEPLOY YAML
+    # (image_size_multiple), because it is a property of the pipeline's VAE, not of the
+    # server: a global flag would have to be declared in every stage-arg registry.
+    _check_image_size_multiple(_image_size_multiple_of(stage_configs), width, height)
 
     # Validate bot_task at SUBMIT time. An unrecognized value would otherwise
     # survive all the way into the job: requires_ar_generation() answers True for

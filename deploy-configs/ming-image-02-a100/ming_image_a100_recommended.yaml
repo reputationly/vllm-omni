@@ -30,6 +30,11 @@ distributed_executor_backend: mp
 dtype: bfloat16
 enable_prefix_caching: false
 
+# z-image VAE 要求画布宽高是 16 的倍数。引擎在去噪内部才检查，异步任务受理后
+# 才会失败（网关侧表现为 500），且 GPU 已经白跑一趟。在这里声明之后，
+# /v1/tasks/image/ 在提交时就会 400。
+image_size_multiple: 16
+
 stages:
   - stage_id: 0
     enforce_eager: true

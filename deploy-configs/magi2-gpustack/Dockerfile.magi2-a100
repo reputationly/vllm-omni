@@ -1,0 +1,34 @@
+# MAGI-2-preview on 2×4 A100-PCIE-40G, derived from the fleet's arm64 vllm-omni image.
+#
+# 需要的三件事，缺一不可：
+#   1. Ray（镜像里没有；GPUStack 的 distributed_inference_across_workers 要走 Ray executor）
+#   2. MAGI-2 的几个放置/分块补丁（编码器分层分片 + 预计算 embedding、MoE/Norm token 分块、
+#      Ray worker 环境转发 GLOO_/TP_/MAGI2_）
+#   3. 一个能把 distributed_executor_backend 设成 ray 的入口（见 runner 说明）
+FROM crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com/reputationly/vllm-omni:arm64-a100-latest
+
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} ray==2.51.1
+
+COPY magi2/pipeline_magi2.py  /usr/local/lib/python3.12/dist-packages/vllm_omni/diffusion/models/magi2/pipeline_magi2.py
+COPY magi2/conditioning.py    /usr/local/lib/python3.12/dist-packages/vllm_omni/diffusion/models/magi2/conditioning.py
+COPY magi2/mh_moe_cuda.py     /usr/local/lib/python3.12/dist-packages/vllm_omni/diffusion/models/magi2/layers/cuda/mh_moe.py
+COPY magi2/normalization.py   /usr/local/lib/python3.12/dist-packages/vllm_omni/diffusion/models/magi2/layers/native/normalization.py
+COPY magi2/ray_executor.py    /usr/local/lib/python3.12/dist-packages/vllm_omni/diffusion/executor/ray_executor.py
+# MAGI-2 不是 OMNI_PIPELINES 注册项，deploy YAML 会被拒绝；served 部署通过这个补丁
+# 从环境变量拿 executor backend 和 stage 初始化预算。
+COPY magi2/omni_base.py       /usr/local/lib/python3.12/dist-packages/vllm_omni/entrypoints/omni_base.py
+
+# 预计算 prompt embedding 的工具（每个 prompt 上线前跑一次）
+COPY magi2/precompute_embeds.py /opt/magi2/precompute_embeds.py
+
+ENV MAGI2_EXECUTOR_BACKEND=ray \
+    MAGI2_INIT_TIMEOUT_S=3600 \
+    MAGI2_TEXT_ENC_OFFLOAD_MODE=split \
+    MAGI2_MOE_TOKEN_CHUNK=512 \
+    MAGI2_NORM_TOKEN_CHUNK=512 \
+    MAGI2_FLASH_ATTN_VERSION=2 \
+    VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S=14400 \
+    VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=14400 \
+    OMP_NUM_THREADS=8 \
+    MKL_NUM_THREADS=8

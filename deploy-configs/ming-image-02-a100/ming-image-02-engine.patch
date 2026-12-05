@@ -1,0 +1,308 @@
+diff -ruN orig/vllm_omni/diffusion/data.py new/vllm_omni/diffusion/data.py
+--- orig/vllm_omni/diffusion/data.py	2026-11-29 19:01:12
++++ new/vllm_omni/diffusion/data.py	2026-11-29 19:01:12
+@@ -737,6 +737,72 @@
+         raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{item}'")
+ 
+ 
++_MING_MODEL_TYPES = frozenset(
++    {
++        "bailingmm_moe_v2_lite",
++        "ming_flash_omni",
++        "ming_flash_omni_thinker",
++    }
++)
++
++# Ming-flash-omni-2.0 and the Ming-Image Design/Layer releases publish the SAME
++# ``model_type`` (``bailingmm_moe_v2_lite``) and the same ``architectures``
++# entry, so the root ``config.json`` cannot tell them apart. They still need
++# different diffusion pipelines, and the difference is not cosmetic:
++#   Ming-flash-omni-2.0         -> MingImagePipeline
++#                                  thinker hidden 4096, DiT out_channels 384
++#   Ming-Image-*-Design[-Layer] -> MingImageDiffusionPipeline / ...Layered...
++#                                  thinker hidden 2048, RGBA DiT out_channels 64
++# Wiring the flash-omni pipeline to a Design checkpoint yields proj_in
++# (1536, 4096) against a (1536, 2048) checkpoint and a DiT final layer asking
++# for 384 channels against 64, i.e. the checkpoint cannot be loaded at all.
++#
++# ``mlp/config.json`` is the discriminator: only the Design/Layer releases ship
++# the learnable-image-query + direct-VLM condition contract that
++# ``MingImageConditioning`` consumes.
++_MING_IMAGE_DIFFUSION_CLASSES = frozenset(
++    {
++        "MingImageDiffusionPipeline",
++        "MingImageLayeredDiffusionPipeline",
++    }
++)
++
++_MING_IMAGE_MLP_MARKERS = (
++    "use_vlm_directvlm_condition",
++    "use_learnable_token_condition",
++    "selected_hidden_states_layers",
++    "diffusion_inner_dim",
++)
++
++
++def _resolve_ming_pipeline_class(model: str | None, revision: str | None) -> str | None:
++    """Pick the Ming image-generation pipeline class for ``model``.
++
++    Callers only reach this for checkpoints already identified as Ming, so a
++    ``None`` return means the layout could not be classified and the caller's
++    historical default still applies.
++    """
++    from vllm.transformers_utils.config import get_hf_file_to_dict
++
++    try:
++        mlp_cfg = get_hf_file_to_dict("mlp/config.json", model, revision=revision)
++    except Exception:
++        return None
++    if not isinstance(mlp_cfg, dict):
++        return None
++    if not all(marker in mlp_cfg for marker in _MING_IMAGE_MLP_MARKERS):
++        # Ming-flash-omni imagegen: no direct-VLM / learnable-query contract.
++        return "MingImagePipeline"
++
++    layered = False
++    try:
++        tf_cfg = get_hf_file_to_dict("transformer/config.json", model, revision=revision) or {}
++        layered = tf_cfg.get("alignment_padding_mode") == "learned" and bool(tf_cfg.get("multi_frame_output"))
++    except Exception:
++        pass
++    return "MingImageLayeredDiffusionPipeline" if layered else "MingImageDiffusionPipeline"
++
++
+ def resolve_model_class_name(
+     model: str | None,
+     diffusion_load_format: str = "default",
+@@ -795,12 +861,8 @@
+         return "LancePipeline"
+     if model_type == "neo_chat":
+         return "SenseNovaU1Pipeline"
+-    if "BailingMM2NativeForConditionalGeneration" in architectures or model_type in (
+-        "bailingmm_moe_v2_lite",
+-        "ming_flash_omni",
+-        "ming_flash_omni_thinker",
+-    ):
+-        return "MingImagePipeline"
++    if "BailingMM2NativeForConditionalGeneration" in architectures or model_type in _MING_MODEL_TYPES:
++        return _resolve_ming_pipeline_class(model, revision) or "MingImagePipeline"
+     if model_type == "nextstep":
+         return "NextStep11Pipeline"
+     if model_type == "s2v":
+@@ -1939,16 +2001,27 @@
+                     self.model_class_name = "SenseNovaU1Pipeline"
+                     self.tf_model_config = TransformerConfig()
+                     self.update_multimodal_support()
+-                elif "BailingMM2NativeForConditionalGeneration" in architectures or model_type in (
+-                    "bailingmm_moe_v2_lite",
+-                    "ming_flash_omni",
+-                    "ming_flash_omni_thinker",
+-                ):
+-                    # Ming-flash-omni-2.0 — imagegen stage uses the custom
+-                    # ``MingImagePipeline`` (ZImage DiT + Qwen2 connector). See
+-                    # vllm_omni/diffusion/models/ming_flash_omni/pipeline_ming_imagegen.py.
+-                    self.model_class_name = "MingImagePipeline"
+-                    self.tf_model_config = TransformerConfig()
++                elif "BailingMM2NativeForConditionalGeneration" in architectures or model_type in _MING_MODEL_TYPES:
++                    # The Ming family splits into two incompatible image pipelines
++                    # under one HF ``model_type``; see
++                    # ``_resolve_ming_pipeline_class`` for the discriminator.
++                    # An explicit selection (deploy topology / CLI) wins, matching
++                    # the neighbouring nextstep/s2v branches.
++                    if self.model_class_name is None:
++                        self.model_class_name = (
++                            _resolve_ming_pipeline_class(self.model, self.revision) or "MingImagePipeline"
++                        )
++                    if self.model_class_name in _MING_IMAGE_DIFFUSION_CLASSES:
++                        # MingImageDiffusionPipeline validates the checkpoint variant
++                        # against the vendor transformer/config.json (_class_name,
++                        # alignment_padding_mode, multi_frame_output), so this stage
++                        # must see the real component config rather than a blank one.
++                        if not self._load_component_transformer_config():
++                            self.set_tf_model_config(TransformerConfig())
++                    else:
++                        # Ming-flash-omni's imagegen pipeline builds its DiT from its
++                        # own defaults.
++                        self.tf_model_config = TransformerConfig()
+                     self.update_multimodal_support()
+                 elif model_type == "nextstep":
+                     if self.model_class_name is None:
+diff -ruN orig/vllm_omni/diffusion/models/ming_image/pipeline.py new/vllm_omni/diffusion/models/ming_image/pipeline.py
+--- orig/vllm_omni/diffusion/models/ming_image/pipeline.py	2026-11-29 19:01:12
++++ new/vllm_omni/diffusion/models/ming_image/pipeline.py	2026-11-29 19:01:12
+@@ -204,17 +204,31 @@
+     def setup_compile(self) -> None:
+         # Keep request preparation, scheduling, and VAE work eager,
+         # while capturing repeated DiT blocks for CUDAGraph Trees replay.
+-        if self.od_config.diffusion_compile_granularity != "regional":
+-            logger.warning(
+-                "Ming-Image CUDA Graph uses regional DiT compilation; diffusion_compile_granularity=%r is ignored.",
+-                self.od_config.diffusion_compile_granularity,
+-            )
+-        self.transformer = regionally_compile(
+-            self.transformer,
+-            mode="reduce-overhead",
+-            fullgraph=True,
+-            dynamic=self.od_config.diffusion_compile_dynamic,
+-        )
++        granularity = self.od_config.diffusion_compile_granularity
++        if granularity == "none":
++            # Honour the same opt-out the generic diffusion runner implements.
++            # Regional compilation is ``fullgraph=True``, so a single
++            # untraceable op (e.g. a flash-attn varlen ctypes ``_FuncPtr`` in
++            # some vLLM builds) is a hard failure rather than a graph break —
++            # being able to turn compilation off is what keeps those builds
++            # usable.
++            logger.info("Ming-Image: torch.compile disabled (granularity 'none'); running the DiT eagerly.")
++            self._uses_cudagraph_trees = False
++            return
++        compile_kwargs: dict[str, Any] = {
++            "mode": "reduce-overhead",
++            "fullgraph": True,
++            "dynamic": self.od_config.diffusion_compile_dynamic,
++        }
++        if granularity == "full":
++            self.transformer.compile(**compile_kwargs)
++        else:
++            if granularity != "regional":
++                logger.warning(
++                    "Ming-Image CUDA Graph uses regional DiT compilation; diffusion_compile_granularity=%r is ignored.",
++                    granularity,
++                )
++            self.transformer = regionally_compile(self.transformer, **compile_kwargs)
+         self._uses_cudagraph_trees = True
+ 
+     def encode_prompt(self, *args, **kwargs):
+diff -ruN orig/vllm_omni/engine/orchestrator.py new/vllm_omni/engine/orchestrator.py
+--- orig/vllm_omni/engine/orchestrator.py	2026-11-29 19:01:12
++++ new/vllm_omni/engine/orchestrator.py	2026-11-29 19:01:12
+@@ -2027,6 +2027,29 @@
+                 f"Request contains a value that cannot be serialized: {e}",
+             )
+             return False
++        except Exception as e:
++            # Catch-all so one bad request can never take the deployment down.
++            # Without it, an exception a stage-input bridge raises outside the
++            # taxonomy above escaped into the orchestrator task group, which
++            # logs "Fatal error in orchestrator tasks", shuts down every client
++            # and exits the container (observed with Ming-Image's
++            # image-query-suffix check on /v1/images/generations). Failing this
++            # request is strictly better than losing the server; the traceback
++            # is kept in the log for triage.
++            logger.exception(
++                "[Orchestrator] Unexpected error during %s for req=%s on stage-%s; failing this request only",
++                operation,
++                req_id,
++                stage_id,
++            )
++            await self._fail_request_client_error(
++                req_id,
++                stage_id,
++                f"{type(e).__name__} while preparing the request for stage {stage_id}: {e}",
++                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
++                error_type=type(e).__name__,
++            )
++            return False
+ 
+     # ---- Shared helpers ----
+ 
+diff -ruN orig/vllm_omni/entrypoints/openai/api_server.py new/vllm_omni/entrypoints/openai/api_server.py
+--- orig/vllm_omni/entrypoints/openai/api_server.py	2026-11-29 19:01:12
++++ new/vllm_omni/entrypoints/openai/api_server.py	2026-11-29 19:01:12
+@@ -2955,6 +2955,17 @@
+         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
+         logger.debug(f"Generating {n} image(s) {size_str}")
+ 
++        # Both branches below bind only part of what the response builder reads:
++        # the multi-stage branch sets ``cot_output`` but never ``result``, and the
++        # single-stage branch the other way round. Leaving either unbound raised
++        # UnboundLocalError *after* the images had been generated, so every
++        # /v1/images/edits call on a multi-stage pipeline failed with
++        # "cannot access local variable 'result'" while burning the whole
++        # generation. ``_extract_usage(None)`` returns None, so a ``None``
++        # ``result`` is a safe default.
++        result: Any | None = None
++        cot_output: str | None = None
++
+         if len(stage_configs) > 1:
+             # Multi-stage pipeline (e.g. GLM-Image AR+Diffusion): route through
+             # the chat handler so the AR stage gets correct max_tokens and
+diff -ruN orig/vllm_omni/entrypoints/openai/serving_chat.py new/vllm_omni/entrypoints/openai/serving_chat.py
+--- orig/vllm_omni/entrypoints/openai/serving_chat.py	2026-11-29 19:01:12
++++ new/vllm_omni/entrypoints/openai/serving_chat.py	2026-11-29 19:01:12
+@@ -3442,6 +3442,15 @@
+             mm_processor_kwargs["target_h"] = height
+         if width is not None:
+             mm_processor_kwargs["target_w"] = width
++        # Same contract as the chat image branch above: model-specific MM
++        # processors detect an image-generation request from this key and apply
++        # their own prompt rewrite (query-token expansion, placeholder
++        # injection). Omitting it left Ming-Image's processor in plain text
++        # mode, so the AR stage never appended its 256 image-query tokens:
++        # /v1/images/generations failed with "prompt is shorter than its
++        # image-query suffix" and /v1/images/edits declared the img2img
++        # modality with no data attached to it.
++        mm_processor_kwargs["modalities"] = list(modalities)
+         if seed is not None and engine_prompt_data is not None:
+             mm_processor_kwargs["vae_generator_seed"] = int(seed)
+         if mm_processor_kwargs:
+@@ -3453,6 +3462,18 @@
+             engine_prompt_data["mask_image"] = mask_image
+         if engine_prompt_data is not None:
+             engine_prompt["multi_modal_data"] = engine_prompt_data
++            # Newer vLLM versions validate multi_modal_data against
++            # multi_modal_uuids, and the chat image branch above supplies those
++            # stable references. The multistage path omitted them, so
++            # /v1/images/edits failed with "multi_modal_data['img2img'] is empty
++            # but multi_modal_uuids['img2img'] is missing" even though the
++            # reference image had been decoded successfully.
++            engine_prompt["multi_modal_uuids"] = {
++                key: [f"{uuid.uuid4().hex}-{key}-{index}" for index in range(len(value))]
++                if isinstance(value, list)
++                else [f"{uuid.uuid4().hex}-{key}-0"]
++                for key, value in engine_prompt_data.items()
++            }
+ 
+         comprehension_idx = self._find_comprehension_stage_index(stage_configs)
+ 
+diff -ruN orig/vllm_omni/model_executor/stage_input_processors/ming_image.py new/vllm_omni/model_executor/stage_input_processors/ming_image.py
+--- orig/vllm_omni/model_executor/stage_input_processors/ming_image.py	2026-11-29 19:01:12
++++ new/vllm_omni/model_executor/stage_input_processors/ming_image.py	2026-11-29 19:01:12
+@@ -26,13 +26,22 @@
+ 
+ 
+ def _validate_query_suffix(prompt_ids: list[int]) -> tuple[int, int]:
++    # OmniClientError, not ValueError: a prompt that never went through the
++    # model's image-generation processor is a request-shaping problem, so the
++    # orchestrator fails just this request with 400. A bare ValueError used to
++    # escape the dispatch guard and kill the whole server.
+     expected = _NUM_QUERY_TOKENS + 2
+     if len(prompt_ids) < expected:
+-        raise ValueError("Ming-Image prompt is shorter than its image-query suffix.")
++        raise OmniClientError(
++            "Ming-Image requires an image-generation prompt carrying its image-query suffix, "
++            f"but the prompt is only {len(prompt_ids)} tokens (need at least {expected})."
++        )
+     start = len(prompt_ids) - _NUM_QUERY_TOKENS - 1
+     end = len(prompt_ids) - 1
+     if prompt_ids[end] != _IMAGE_END_TOKEN_ID or any(token != _IMAGE_PATCH_TOKEN_ID for token in prompt_ids[start:end]):
+-        raise ValueError("Ming-Image query suffix must end with 256 image-patch tokens and an image-end token.")
++        raise OmniClientError(
++            "Ming-Image image-query suffix must end with 256 image-patch tokens and an image-end token."
++        )
+     return start, end
+ 
+ 
+@@ -87,6 +96,12 @@
+     if isinstance(negative_prompt, str) and negative_prompt.strip():
+         raise OmniClientError("Ming-Image uses zero negative conditioning and does not accept negative_prompt.")
+ 
++    # Deliberately NOT falling back to ``sampling_params.layers``: that field
++    # defaults to 4 for every request, so reading it would make a plain
++    # text-to-image request ask for 4 frames ("Ming-Image Design supports
++    # exactly one output frame"). Layer decomposition is driven by the
++    # Ming-Image-specific ``extra_body.num_layers``, which the chat route and
++    # ling_ui_adapter.py both set.
+     num_layers = extra_args.get("num_layers", 1)
+     if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
+         raise OmniClientError(f"num_layers must be a positive integer, got {num_layers!r}.")

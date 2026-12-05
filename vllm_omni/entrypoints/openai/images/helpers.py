@@ -86,15 +86,18 @@ def _check_max_generated_image_size(
             )
 
 
-def _check_image_size_multiple(app_state_args: Any, width: int | None, height: int | None) -> None:
-    """Raise 400 when the requested size is not aligned to ``--image-size-multiple``.
+def _check_image_size_multiple(multiple: int | None, width: int | None, height: int | None) -> None:
+    """Raise 400 when the requested size is not aligned to the deploy's ``image_size_multiple``.
 
     Several VAE-backed pipelines (MiniMax-H3's z-image VAE among them) reject unaligned
     sizes, but they only discover it inside the denoise pass: the async task API has already
     accepted the request, so the caller gets a failed task (surfaced as a 500 by the gateway)
     after paying for the run. Checking at submit turns that into an actionable 400.
+
+    ``multiple`` comes from the deploy YAML (``StageDeployConfig.image_size_multiple``), not
+    from a global CLI flag: it is a property of the deployed pipeline, and a global flag would
+    have to be declared in every stage-arg registry to survive the ownership checks.
     """
-    multiple = getattr(app_state_args, "image_size_multiple", None)
     if not multiple or multiple <= 0:
         return
     for label, value in (("width", width), ("height", height)):
