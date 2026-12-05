@@ -4377,7 +4377,12 @@ async def _generate_task_images(
         )
         if isinstance(result, ErrorResponse):
             raise RuntimeError(getattr(getattr(result, "error", None), "message", None) or str(result))
-        images, _, _, _ = result
+        # generate_diffusion_images grew a fifth element (response_metrics) upstream; this
+        # fork-only multi-stage branch kept unpacking four, so every multi-stage image model
+        # served through /v1/tasks/image/ died with "too many values to unpack (expected 4)"
+        # after the diffusion pass had already run. Same class of bug as the video
+        # EncodedVideoResult unpack: the call site outlives the producer's signature.
+        images, _, _, _, _ = result
         return list(images), None
 
     # Single diffusion stage. This also covers the terminal engine of an
