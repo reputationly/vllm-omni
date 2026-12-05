@@ -86,6 +86,28 @@ def _check_max_generated_image_size(
             )
 
 
+def _check_image_size_multiple(app_state_args: Any, width: int | None, height: int | None) -> None:
+    """Raise 400 when the requested size is not aligned to ``--image-size-multiple``.
+
+    Several VAE-backed pipelines (MiniMax-H3's z-image VAE among them) reject unaligned
+    sizes, but they only discover it inside the denoise pass: the async task API has already
+    accepted the request, so the caller gets a failed task (surfaced as a 500 by the gateway)
+    after paying for the run. Checking at submit turns that into an actionable 400.
+    """
+    multiple = getattr(app_state_args, "image_size_multiple", None)
+    if not multiple or multiple <= 0:
+        return
+    for label, value in (("width", width), ("height", height)):
+        if value is not None and value % multiple != 0:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail=(
+                    f"{label.capitalize()} must be divisible by {multiple} (got {value}). "
+                    f"Adjust the {label} to a multiple of {multiple}."
+                ),
+            )
+
+
 def _build_hunyuan_edit_extra_args(
     *,
     bot_task: str | None,
