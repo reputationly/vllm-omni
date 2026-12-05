@@ -775,6 +775,9 @@ class StageDeployConfig:
 
     # Modality/service constraints consumed outside the core engine config.
     max_generated_image_size: int | None = None
+    # Spatial alignment some VAEs require (MiniMax-H3's z-image VAE: multiple of 16).
+    # Consumed at submit time so an unaligned size is a 400 rather than a failed task.
+    image_size_multiple: int | None = None
     tts_max_instructions_length: int | None = None
 
     # === Pass-through stage engine fields ===
