@@ -17,17 +17,25 @@ import urllib.request
 
 API = "http://127.0.0.1/v2"
 
-# 每副本实测 RAM（GiB）。没有实测的按 8 保守估。
+# 每副本 RAM（GiB），**按热态取**，与模型 env 里的 GPUSTACK_MODEL_RAM_CLAIM 对齐。
+#
+# 为什么必须用热态：同一个模型，没服务过请求的副本和扛过请求的副本差 45% 以上。
+# 实测 h3-ref2va：冷副本进程 RSS 119~121 GiB，服务过的是 174 GiB（+54 GiB，且不回落）。
+# 调度器看的是"此刻还剩多少内存"，如果按冷态估，节点看着够用，第一次请求一来就 OOM
+# —— 这正是"起来了一直 starting"的那种失败。
+#
+# 注意 docker stats 的数字比进程真实 RSS 高（差额是页缓存，可回收），
+# 所以这里取进程 RSS，不用 docker stats。
 RAM_GIB = {
-    "minimax-h3-ref2va": 187,
-    "minimax-h3-fl2va": 120,
-    "minimax-h3-image": 60,
-    "design-layer-2": 65,
-    "design2": 55,
-    "qwen-image-pro": 55,
-    "relayvsr": 40,
+    "minimax-h3-ref2va": 181,   # 热态进程 RSS 174
+    "minimax-h3-fl2va": 189,    # 热态进程 RSS 172
+    "minimax-h3-image": 13,
+    "design-layer-2": 16,
+    "design2": 70,
+    "qwen-image-pro": 14,
+    "relayvsr": 31,
     "tts3": 29,
-    "tts2": 8,
+    "tts2": 12,
 }
 DEFAULT_GIB = 8
 SAFE = 0.85  # 单节点最多用到 85%，留系统和页缓存
