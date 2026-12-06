@@ -1,0 +1,14 @@
+# MAGI-2 Preview, SP8 across two nodes (4 GPUs each), Ray-managed diffusion workers.
+distributed_executor_backend: ray
+stages:
+  - stage_id: 0
+    runtime:
+      env:
+        MAGI2_PROMPT_EMBEDS: /root/magi2-embeds.pt
+        MAGI2_TEXT_ENC_OFFLOAD_MODE: split
+        MAGI2_MOE_TOKEN_CHUNK: "512"
+        MAGI2_FLASH_ATTN_VERSION: "2"
+        VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT_S: "7200"
+        VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "7200"
+        OMP_NUM_THREADS: "8"
+        MKL_NUM_THREADS: "8"

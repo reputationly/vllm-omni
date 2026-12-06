@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flow — Focus without the noise</title>
+<style>
+  :root{
+    --purple:#643cf7;
+    --purple-soft:#f5f3ff;
+    --ink:#0b0b0f;
+    --muted:#6b7280;
+    --page:#fdfdfe;
+    --card:#ffffff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{background:var(--page);}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Inter,Arial,sans-serif;
+    color:var(--ink);
+    -webkit-font-smoothing:antialiased;
+  }
+  .page{width:1024px;margin:0 auto;position:relative;}
+
+  /* ---- nav ---- */
+  nav{
+    display:flex;align-items:center;justify-content:space-between;
+    padding:22px 44px 0 44px;
+  }
+  .wordmark{font-size:42px;font-weight:800;letter-spacing:-.02em;line-height:1}
+  .links{display:flex;gap:34px;padding-top:6px;padding-right:22px}
+  .links a{
+    position:relative;color:var(--ink);text-decoration:none;
+    font-size:19px;letter-spacing:-.01em;padding-bottom:12px;
+  }
+  .links a.active::after{
+    content:"";position:absolute;left:0;right:0;bottom:0;
+    height:3px;border-radius:2px;background:var(--purple);
+  }
+
+  /* ---- hero ---- */
+  .hero{text-align:center;padding-top:186px}
+  .hero h1{
+    font-size:84px;line-height:.99;font-weight:800;letter-spacing:-.035em;
+  }
+  .hero p{
+    margin-top:30px;font-size:20px;letter-spacing:-.01em;color:var(--muted);
+  }
+  .cta{
+    display:inline-flex;align-items:center;justify-content:center;
+    margin-top:59px;width:179px;height:61px;border-radius:14px;
+    background:var(--purple);color:#fff;font-size:20px;font-weight:600;
+    letter-spacing:-.01em;text-decoration:none;
+    box-shadow:0 6px 16px rgba(100,60,247,.22);
+  }
+
+  /* ---- cards ---- */
+  .cards{
+    display:grid;grid-template-columns:repeat(3,289px);gap:26px;
+    padding:0 53px;margin-top:137px;
+  }
+  .card{
+    background:var(--card);border-radius:18px;padding:31px 32px 0 32px;
+    height:229px;
+    box-shadow:0 8px 22px rgba(16,18,35,.07);
+  }
+  .icon{
+    display:block;width:51px;height:51px;border-radius:13px;
+    background:var(--purple-soft);
+  }
+  .card h3{
+    margin-top:30px;font-size:19px;font-weight:700;letter-spacing:-.012em;
+  }
+  .card p{
+    margin-top:10px;font-size:12.5px;line-height:1.6;color:var(--muted);
+    letter-spacing:-.005em;
+  }
+</style>
+</head>
+<body>
+  <div class="page">
+    <nav>
+      <div class="wordmark">Flow</div>
+      <div class="links">
+        <a href="#" class="active">Product</a>
+        <a href="#">Pricing</a>
+        <a href="#">Docs</a>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <h1>Focus without<br>the noise</h1>
+      <p>One calm workspace to plan, focus, and finish.</p>
+      <a class="cta" href="#">Start free</a>
+    </section>
+
+    <section class="cards">
+      <article class="card">
+        <img class="icon" src="assets/icon_0.png" alt="">
+        <h3>Plan your day</h3>
+        <p>Turn scattered tasks into a clear, realistic plan.</p>
+      </article>
+      <article class="card">
+        <img class="icon" src="assets/icon_1.png" alt="">
+        <h3>Focus sessions</h3>
+        <p>Start a distraction-free session and stay in flow.</p>
+      </article>
+      <article class="card">
+        <img class="icon" src="assets/icon_2.png" alt="">
+        <h3>See progress</h3>
+        <p>Know what moved, what slipped, and what comes next.</p>
+      </article>
+    </section>
+  </div>
+</body>
+</html>
