@@ -4781,15 +4781,6 @@ async def _run_image_job(
         )
 
 
-@router.post(
-    "/v1/tasks/image/",
-    responses={
-        HTTPStatus.OK.value: {"model": AudioTaskResponse},
-        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
-        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
-        HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
-    },
-)
 def _image_size_multiple_of(stage_configs: Any) -> int | None:
     """Read ``image_size_multiple`` off the resolved stage configs (deploy YAML)."""
     for cfg in stage_configs or ():
@@ -4799,6 +4790,15 @@ def _image_size_multiple_of(stage_configs: Any) -> int | None:
     return None
 
 
+@router.post(
+    "/v1/tasks/image/",
+    responses={
+        HTTPStatus.OK.value: {"model": AudioTaskResponse},
+        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
+        HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
+        HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
+    },
+)
 async def create_image_task(request: ImageTaskRequest, raw_request: Request) -> AudioTaskResponse:
     """Submit an asynchronous image generation / editing task.
 
