@@ -16,11 +16,6 @@ distributed_executor_backend: mp
 dtype: bfloat16
 enable_prefix_caching: false
 
-# z-image VAE 要求画布宽高是 16 的倍数。引擎在去噪内部才检查，异步任务受理后
-# 才会失败（网关侧表现为 500），且 GPU 已经白跑一趟。在这里声明之后，
-# /v1/tasks/image/ 在提交时就会 400。
-image_size_multiple: 16
-
 stages:
   - stage_id: 0
     enforce_eager: true
@@ -36,6 +31,10 @@ stages:
       seed: 42
 
   - stage_id: 1
+    # z-image VAE 要求画布宽高是 16 的倍数。引擎在去噪内部才检查，异步任务
+    # 受理后才会失败（网关侧表现为 500），且 GPU 已白跑一趟。声明在此后，
+    # /v1/tasks/image/ 在提交时即返回 400。
+    image_size_multiple: 16
     enforce_eager: false
     # 上游默认 regional。这个镜像里的 vLLM 是 0.33.0，flash-attn varlen 那条
     # 路径的可调用体是 ctypes `_FuncPtr`，dynamo 无法 trace，而 regional 用的是

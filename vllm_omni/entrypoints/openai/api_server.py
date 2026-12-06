@@ -4781,13 +4781,41 @@ async def _run_image_job(
         )
 
 
-def _image_size_multiple_of(stage_configs: Any) -> int | None:
-    """Read ``image_size_multiple`` off the resolved stage configs (deploy YAML)."""
-    for cfg in stage_configs or ():
-        value = getattr(cfg, "image_size_multiple", None)
-        if value:
-            return int(value)
-    return None
+_UNSET: Any = object()
+
+
+def _image_size_multiple_of(app_state_args: Any) -> int | None:
+    """Read ``image_size_multiple`` from the deploy YAML the server was started with.
+
+    Not from ``stage_configs``: those are the RESOLVED runtime configs
+    (``VllmOmniDiffusionStageConfig``), which never carried deploy-YAML-only fields --
+    reading them there silently returns None and the check never fires (that is exactly
+    how the first two attempts at this failed). ``args.deploy_config`` is the YAML path,
+    so re-reading it is authoritative. Cached on the args namespace: the file is parsed
+    at most once per process, not once per request.
+    """
+    cached = getattr(app_state_args, "_image_size_multiple_cache", _UNSET)
+    if cached is not _UNSET:
+        return cached
+
+    value: int | None = None
+    path = getattr(app_state_args, "deploy_config", None)
+    if path:
+        try:
+            from vllm_omni.config.stage_config import load_deploy_config
+
+            for stage in load_deploy_config(path).stages:
+                stage_value = getattr(stage, "image_size_multiple", None)
+                if stage_value:
+                    value = int(stage_value)
+                    break
+        except Exception:  # noqa: BLE001 - a bad/missing YAML must not break serving
+            value = None
+    try:
+        setattr(app_state_args, "_image_size_multiple_cache", value)
+    except Exception:  # noqa: BLE001 - namespace may be read-only in exotic embeddings
+        pass
+    return value
 
 
 @router.post(
@@ -4863,7 +4891,21 @@ async def create_image_task(request: ImageTaskRequest, raw_request: Request) -> 
     # than a 400 they can act on. The requirement is declared by the DEPLOY YAML
     # (image_size_multiple), because it is a property of the pipeline's VAE, not of the
     # server: a global flag would have to be declared in every stage-arg registry.
-    _check_image_size_multiple(_image_size_multiple_of(stage_configs), width, height)
+    _multiple = _image_size_multiple_of(app_state_args)
+    _check_image_size_multiple(_multiple, width, height)
+    # `size` is not modeled on ImageTaskRequest (extra="allow") and `output_size()` reads only
+    # target_shape/aspect_ratio -- so a caller passing a raw "WxH" string sailed past the
+    # check above while the pipeline still received that exact size. Validate every shape the
+    # request actually carries, not just the ones we resolved.
+    if request.target_shape and len(request.target_shape) == 2:
+        _check_image_size_multiple(_multiple, int(request.target_shape[1]), int(request.target_shape[0]))
+    _raw_size = getattr(request, "size", None)
+    if isinstance(_raw_size, str) and "x" in _raw_size.lower():
+        _parts = _raw_size.lower().split("x", 1)
+        try:
+            _check_image_size_multiple(_multiple, int(_parts[0]), int(_parts[1]))
+        except ValueError:
+            pass  # 非 "WxH" 形态（比例词等）交给下游自己的校验
 
     # Validate bot_task at SUBMIT time. An unrecognized value would otherwise
     # survive all the way into the job: requires_ar_generation() answers True for
