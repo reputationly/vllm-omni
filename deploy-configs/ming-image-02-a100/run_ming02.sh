@@ -13,7 +13,9 @@
 # =============================================================================
 set -u
 
-IMG="${IMG:-crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com/reputationly/vllm-omni:arm64-a100-latest}"
+# 固定到具体 tag：`:arm64-a100-latest` 会随每次重建漂移，导致同一个脚本在不同时间
+# 跑到不同镜像上。需要换镜像时显式传 IMG=<repo>:<tag>。
+IMG="${IMG:-crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com/reputationly/vllm-omni:arm64-a100-20261206-0207-3b294033}"
 M="${M:-/nfs-models/wuhanjisuan894/models/Ming-Image-0.2-Design}"
 YAML="${YAML:-/nfs-models/wuhanjisuan894/ming02/ming_image_a100.yaml}"
 NAME="${NAME:-ming02}"

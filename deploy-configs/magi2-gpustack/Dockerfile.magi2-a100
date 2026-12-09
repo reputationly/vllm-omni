@@ -5,7 +5,8 @@
 #   2. MAGI-2 的几个放置/分块补丁（编码器分层分片 + 预计算 embedding、MoE/Norm token 分块、
 #      Ray worker 环境转发 GLOO_/TP_/MAGI2_）
 #   3. 一个能把 distributed_executor_backend 设成 ray 的入口（见 runner 说明）
-FROM crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com/reputationly/vllm-omni:arm64-a100-latest
+# 固定基座 tag：用 `:arm64-a100-latest` 构建会随该 tag 漂移而产出不可复现的镜像。
+FROM crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com/reputationly/vllm-omni:arm64-a100-20261206-0207-3b294033
 
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} ray==2.51.1
