@@ -4,6 +4,8 @@ FROM ${BASE_IMAGE}
 # Use the official wheel's declared NCCL dependency for the Omni runtime.
 ENV UV_OVERRIDE=""
 
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
 # Verify the official release runtime against the same source and package
 # identity as CUDA CI.
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
@@ -44,7 +46,7 @@ RUN ln -sf /usr/bin/python3 /usr/bin/python
 # the model needing a skipped dep surfaces a clear ImportError at serve time.
 # NOTE: install the individual g2p packages, NOT `pip install -e ".[soulx-svs]"`
 # (that reinstalls vllm-omni editable in-place — a footgun; Phase 2 POC 踩过).
-RUN PY="$(python3 -c 'import sys; print(sys.executable)')"; \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; PY="$(python3 -c 'import sys; print(sys.executable)')"; \
     for pkg in "voxcpm>=2.0.2" "s3tokenizer>=0.3.0" "torchdiffeq>=0.2.5" "cn2an>=0.5.22" "funasr>=1.0.0" \
                "BS-RoFormer" "g2pM>=0.1.2.5" "g2p-en>=2.1.0" "ToJyutping>=3.2.0" \
                "fugashi>=1.2.0" "unidic-lite>=1.0.8"; do \
@@ -79,7 +81,7 @@ RUN CUDA_VER_DASH="$(nvcc --version | sed -n 's/^Cuda compilation tools, release
         "libcufft-dev-${CUDA_VER_DASH}" \
       && apt-get clean && rm -rf /var/lib/apt/lists/*) \
       || echo "WARN: failed to install CUDA math-lib dev headers for ${CUDA_VER_DASH} (SpargeAttn build may fail)"
-RUN (git clone --depth 1 https://github.com/thu-ml/SpargeAttn.git /tmp/SpargeAttn \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; (git clone --depth 1 https://github.com/thu-ml/SpargeAttn.git /tmp/SpargeAttn \
       && cd /tmp/SpargeAttn \
       && TORCH_CUDA_ARCH_LIST=8.0 LIBRARY_PATH="/usr/local/cuda/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}" \
          pip install . --no-build-isolation \
@@ -101,7 +103,7 @@ RUN (git clone --depth 1 https://github.com/thu-ml/SpargeAttn.git /tmp/SpargeAtt
 # install therefore surfaces loudly at serve time, not as bad output.
 # The isolated install is tried first; SLA's setup.py may import torch at module
 # level the way SpargeAttn's does, which only builds with --no-build-isolation.
-RUN pip install --no-cache-dir "git+https://github.com/thu-ml/SLA.git" \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; pip install --no-cache-dir "git+https://github.com/thu-ml/SLA.git" \
       || pip install --no-cache-dir --no-build-isolation "git+https://github.com/thu-ml/SLA.git" \
       || echo "WARN: SLA install failed (SLA_ATTN / SLA_SAGE2_ATTN backends won't be available)"
 
@@ -127,7 +129,7 @@ COPY vllm_omni/deploy/soulxsinger_svs.yaml vllm_omni/deploy/soulxsinger_svc.yaml
 # rebuild the SpargeAttn source build.
 ARG INSTALL_TEST_DEPS=0
 COPY requirements/test.txt /tmp/requirements-test.txt
-RUN if [ "$INSTALL_TEST_DEPS" = "1" ]; then \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; if [ "$INSTALL_TEST_DEPS" = "1" ]; then \
       pip install --no-cache-dir -r /tmp/requirements-test.txt; \
     else \
       echo "INSTALL_TEST_DEPS=0: skipping test-only deps"; \
@@ -158,7 +160,7 @@ ENV VLLM_OMNI_VERSION_OVERRIDE=${VLLM_OMNI_VERSION_OVERRIDE}
 # Step 2: Copy vllm-omni code and install
 RUN mkdir -p ${COMMON_WORKDIR}/vllm-omni
 COPY . ${COMMON_WORKDIR}/vllm-omni
-RUN cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir \
     -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
     "nvidia-nccl-cu13==2.30.7" \
     "vllm==${VLLM_VERSION}" \
@@ -167,12 +169,12 @@ RUN cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'imp
 # Rebuild LMCache against the selected Torch ABI instead of relying on a
 # precompiled connector wheel with the same Python package version. Retain
 # every published CUDA architecture.
-RUN uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" \
     -r ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-runtime.txt \
     --override ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-telemetry-overrides.txt \
     ninja "packaging>=24.2" "setuptools>=77.0.3,<81.0.0" \
     "setuptools_scm>=8" "grpcio==1.78.0" "grpcio-tools==1.78.0" wheel
-RUN PYTHON_SITE=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; PYTHON_SITE=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
     test -f "${PYTHON_SITE}/nvidia/cu13/include/cusparse.h" && \
     test -f "${PYTHON_SITE}/nvidia/cusparselt/include/cusparseLt.h" && \
     CUDA_VISIBLE_DEVICES="" CUDA_HOME=/usr/local/cuda BUILD_WITH_CUDA=1 MAX_JOBS=3 NVCC_THREADS=1 \
@@ -190,7 +192,7 @@ RUN python3 ${COMMON_WORKDIR}/vllm-omni/tools/prepare_ci_telemetry.py --check-ru
 # -- which is clean on amd64 -- fails here with "built for a different platform".
 # Reinstall that same version from the aarch64 wheel and KEEP the gate: dropping
 # the check would hide real dependency drift in every future bump.
-RUN if [ "$(uname -m)" != "x86_64" ]; then \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; if [ "$(uname -m)" != "x86_64" ]; then \
       V=$(python3 -c "import importlib.metadata as m; print(m.version('nvidia-cusparselt-cu13'))") && \
       uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" \
         --force-reinstall --no-deps --only-binary=:all: --no-cache-dir \
@@ -226,7 +228,7 @@ RUN uv pip check --python "$(python3 -c 'import sys; print(sys.executable)')" > 
 # cuDNN 9.24 causes the original Qwen-Image 2.1 pixel gate to fail under
 # Torch 2.14. Keep Torch's declared Python dependencies and load the verified
 # NVIDIA 9.25.1 wheel in a private target outside Python's import path.
-RUN uv pip install --target /opt/vllm-omni-cudnn --no-deps --only-binary=:all: \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; uv pip install --target /opt/vllm-omni-cudnn --no-deps --only-binary=:all: \
     --require-hashes -r ${COMMON_WORKDIR}/vllm-omni/requirements/cudnn-runtime.txt
 ENV LD_PRELOAD="/opt/vllm-omni-cudnn/nvidia/cudnn/lib/libcudnn.so.9 ${LD_PRELOAD:-}"
 ENV LD_LIBRARY_PATH="/opt/vllm-omni-cudnn/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-/usr/local/nvidia/lib:/usr/local/nvidia/lib64}"
@@ -238,7 +240,7 @@ RUN python3 -c "from vllm._version import __commit_id__, __version__; commit = (
 # 报 packaging.version.InvalidVersion: Invalid version: 'dev'。
 # best-effort：torchao 与 torch 版本绑定很紧，装不上不该让整个镜像构建失败 ——
 # 缺它时只有 torchao_* 量化档在启动时报 ImportError，别的模型不受影响。
-RUN PY="$(python3 -c 'import sys; print(sys.executable)')"; \
+RUN export PIP_INDEX_URL="$PIP_INDEX_URL" UV_DEFAULT_INDEX="$PIP_INDEX_URL" UV_INDEX_URL="$PIP_INDEX_URL"; PY="$(python3 -c 'import sys; print(sys.executable)')"; \
     uv pip install --python "$PY" --no-cache-dir --no-deps torchao \
       || echo "WARN: torchao 未装上，torchao_* 量化档不可用"
 
