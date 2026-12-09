@@ -110,12 +110,23 @@ def validate_export(directory: Path, task: str, kind: str) -> None:
     manifest = json.loads((directory / "export_manifest.json").read_text())
     config = json.loads((directory / "config.json").read_text())
     precision = "w4a8" if kind == "pro" else "int8"
+
+    def declared(meta: dict) -> object:
+        """Return the single precision declared by *meta*, or None if absent/ambiguous.
+
+        Exports published before 2026-12-07 spell ``precision`` as
+        ``gemm_backend``; only that alias is accepted, and two disagreeing
+        spellings are rejected rather than silently resolved.
+        """
+        values = [value for value in (meta.get("precision"), meta.get("gemm_backend")) if value is not None]
+        return values[0] if values and all(value == values[0] for value in values) else None
+
     if (
         manifest.get("task") != task
         or manifest.get("kind") != kind
         or config.get("task") != task
-        or config.get("precision") != precision
-        or manifest.get("precision") != precision
+        or declared(config) != precision
+        or declared(manifest) != precision
     ):
         raise ValueError(f"{directory}: expected {task} {kind} {precision} weights")
 
