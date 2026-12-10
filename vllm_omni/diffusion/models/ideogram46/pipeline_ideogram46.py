@@ -381,6 +381,75 @@ def get_ideogram46_post_process_func(od_config: OmniDiffusionConfig):
     return post_process_func
 
 
+def _text_encoder_needs_fp8_dequant(src_dir: str) -> bool:
+    """True when the text encoder ships raw F8 weights and declares no quantization_config."""
+    import glob
+    import json as _json
+    import struct
+
+    cfg_path = os.path.join(src_dir, "config.json")
+    try:
+        cfg = _json.loads(open(cfg_path).read())
+    except Exception:
+        return False
+    if cfg.get("quantization_config"):
+        return False
+    for shard in glob.glob(os.path.join(src_dir, "*.safetensors"))[:1]:
+        with open(shard, "rb") as fh:
+            header_len = struct.unpack("<Q", fh.read(8))[0]
+            header = _json.loads(fh.read(header_len))
+        return any(meta.get("dtype") == "F8_E4M3" for key, meta in header.items() if key != "__metadata__")
+    return False
+
+
+def _materialize_bf16_text_encoder(src_dir: str, cache_dir: str) -> str:
+    """Dequantize an FP8 text-encoder checkpoint to bf16 once and return the cached dir.
+
+    The fp8 exports ship the text encoder with F8_E4M3 weights plus per-output-channel
+    F32 `weight_scale` tensors, and their config.json declares no quantization_config
+    (unlike the nf4 exports, which bitsandbytes handles). Loading such a checkpoint with
+    `AutoModel.from_pretrained` therefore ignores the scales and yields garbage prompt
+    embeddings — the model then renders prompt-agnostic images.
+    """
+    import glob
+    import json as _json
+    import shutil
+
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    marker = os.path.join(cache_dir, ".complete")
+    if os.path.isfile(marker):
+        return cache_dir
+
+    os.makedirs(cache_dir, exist_ok=True)
+    for name in os.listdir(src_dir):
+        src = os.path.join(src_dir, name)
+        if not os.path.isfile(src):
+            continue
+        if name.endswith(".safetensors") or name == "model.safetensors.index.json":
+            continue
+        shutil.copy2(src, os.path.join(cache_dir, name))
+
+    merged: dict[str, torch.Tensor] = {}
+    for shard in sorted(glob.glob(os.path.join(src_dir, "*.safetensors"))):
+        merged.update(load_file(shard))
+    scales = {k[:-6]: v for k, v in merged.items() if k.endswith("_scale")}
+    for base, scale in scales.items():
+        weight = merged[base]
+        merged[base] = (
+            weight.to(torch.float32) * scale.to(torch.float32).reshape(-1, *([1] * (weight.dim() - 1)))
+        ).to(torch.bfloat16)
+    for base in scales:
+        merged.pop(base + "_scale", None)
+    for key, tensor in list(merged.items()):
+        if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            merged[key] = tensor.to(torch.bfloat16)
+    save_file(merged, os.path.join(cache_dir, "model.safetensors"))
+    open(marker, "w").write(_json.dumps({"source": src_dir, "tensors": len(merged)}))
+    return cache_dir
+
+
 def _reference_position_ids(grids: list[tuple[int, int]], start_position: int) -> torch.Tensor:
     """(t, h, w) MRoPE positions for reference tokens, anchored just past the text tokens."""
     blocks = []
@@ -553,9 +622,17 @@ class Ideogram46Pipeline(
         # no asymmetric CFG (guidance_scale defaults to 1.0 upstream).
         self.unconditional_transformer = None
 
+        text_encoder_dir = os.path.join(model, "text_encoder")
+        needs_dequant = _text_encoder_needs_fp8_dequant(text_encoder_dir)
+        if needs_dequant:
+            cache = os.environ.get(
+                "VLLM_OMNI_IG46_TE_CACHE",
+                os.path.join("/nfs-output/ideogram46/_te_bf16", os.path.basename(os.path.normpath(model))),
+            )
+            text_encoder_dir = _materialize_bf16_text_encoder(text_encoder_dir, cache)
+            print(f"[ideogram46] fp8 text encoder dequantized to bf16 cache: {text_encoder_dir}", flush=True)
         self.text_encoder = AutoModel.from_pretrained(
-            model,
-            subfolder="text_encoder",
+            text_encoder_dir,
             local_files_only=local_files_only,
             trust_remote_code=True,
             torch_dtype=runtime_dtype,
