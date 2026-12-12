@@ -23,7 +23,7 @@ BLOCK = 16
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
     """Same assertion as the CPU test, against the real op's schema and CUDA codegen.
 

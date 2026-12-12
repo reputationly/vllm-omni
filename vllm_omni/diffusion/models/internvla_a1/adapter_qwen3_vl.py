@@ -18,7 +18,6 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLVisionModel,
     Unpack,
     apply_rotary_pos_emb,
-    check_model_inputs,
     create_causal_mask,
     deprecate_kwarg,
     eager_attention_forward,
@@ -41,6 +40,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLTextRMSNorm as HFQwen3VLTextRMSNorm,
 )
+from transformers.utils.generic import check_model_inputs
 
 
 class Qwen3VLTextRMSNorm(HFQwen3VLTextRMSNorm):

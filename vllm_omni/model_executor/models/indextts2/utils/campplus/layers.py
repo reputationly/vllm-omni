@@ -80,6 +80,13 @@ class CAMLayer(nn.Module):
 
     def forward(self, x):
         y = self.linear_local(x)
+        if getattr(self, "_segment_gates", False) and not self.training and not torch.is_grad_enabled() and x.is_cuda:
+            segment = 100
+            context = x.mean(-1, keepdim=True) + F.avg_pool1d(x, segment, segment, ceil_mode=True)
+            context = context.transpose(1, 2).contiguous()
+            context = self.relu(F.linear(context, self.linear1.weight[:, :, 0], self.linear1.bias))
+            gates = self.sigmoid(F.linear(context, self.linear2.weight[:, :, 0], self.linear2.bias)).transpose(1, 2)
+            return y * gates.repeat_interleave(segment, dim=-1)[..., : x.shape[-1]]
         context = x.mean(-1, keepdim=True) + self.seg_pooling(x)
         context = self.relu(self.linear1(context))
         m = self.sigmoid(self.linear2(context))

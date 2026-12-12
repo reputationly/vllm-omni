@@ -5,7 +5,8 @@ from contextlib import contextmanager
 from functools import partial
 
 import torch
-from vllm.utils.torch_utils import supports_xpu_graph
+
+from vllm_omni.platforms.interface import supports_xpu_graph as supports_xpu_graph
 
 
 @contextmanager

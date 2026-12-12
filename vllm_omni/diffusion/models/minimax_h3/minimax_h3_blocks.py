@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -943,10 +943,11 @@ class MiniMaxH3AdalnProj(nn.Module):
             )
         self._adaln_cache = adaln_cache
         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
+        self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
         self._weight_stager: PinnedModuleStager | None = None
         self._host_signature: tuple[Any, ...] | None = None
-        if self._offload_weights and quant_config is not None:
-            raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
+        if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
+            raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
@@ -955,18 +956,26 @@ class MiniMaxH3AdalnProj(nn.Module):
         # ``adaln_rank`` affine coordinates and moves the linear's bias into an fp32
         # ``folded_bias`` buffer that the forward adds before rounding.
         self.pruned = arch.adaln_rank is not None
-        # Allocate host weights from the start: moving them after construction
-        # would still require enough VRAM for the complete resident model.
-        with torch.device("cpu") if self._offload_weights else nullcontext():
-            self.linear = ColumnParallelLinear(
-                arch.adaln_rank if self.pruned else arch.time_embed_dim,
-                out_features,
-                bias=not self.pruned,
-                gather_output=True,
-                params_dtype=_BF16_DTYPE,
-                quant_config=quant_config,
-                prefix=f"{prefix}.linear",
-            )
+        if self.pruned and self._online_checkpoint:
+            # Online AdaLN derives projections from the released linear; a pruned
+            # checkpoint has no such linear, so the two cannot be combined.
+            raise ValueError("MiniMax H3 online AdaLN precomputation does not support AdaLN-pruned checkpoints")
+        if self._online_checkpoint:
+            # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
+            self.linear = None
+        else:
+            # Allocate host weights from the start: moving them after construction
+            # would still require enough VRAM for the complete resident model.
+            with torch.device("cpu") if self._offload_weights else nullcontext():
+                self.linear = ColumnParallelLinear(
+                    arch.adaln_rank if self.pruned else arch.time_embed_dim,
+                    out_features,
+                    bias=not self.pruned,
+                    gather_output=True,
+                    params_dtype=_BF16_DTYPE,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.linear",
+                )
         if self.pruned:
             self.register_buffer(
                 "folded_bias",
@@ -1022,44 +1031,49 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._weight_stager = PinnedModuleStager(self, device, cache_retention=BoundedAllocatorCache(device))
             self._host_signature = self._offload_signature()
 
+    def _project_one(self, t_emb: torch.Tensor) -> torch.Tensor:
+        if self.pruned:
+            # The pruned table contains the coordinates of silu(time_embedder(t)),
+            # so no activation here. This order is part of the checkpoint
+            # semantics: the folded bias carries most of the modulation and must
+            # not be rounded to BF16 before addition.
+            x = self.linear(t_emb.to(_BF16_DTYPE))[0]
+            return (x.float() + self.folded_bias).to(x.dtype)
+        return self.linear(nn.functional.silu(t_emb).to(_BF16_DTYPE))[0]
+
+    def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        # AdaLN offload keeps the whole projector -- the column-parallel linear
+        # and, on pruned checkpoints, the ``folded_bias`` buffer -- on a pinned
+        # CPU master. Both are read by one projection, so the staging envelope
+        # covers the bias add as well as the matmul.
+        stager = self._weight_stager
+        if stager is not None:
+            stager.load()
+        try:
+            return tuple(self._project_one(embedding) for embedding in embeddings)
+        finally:
+            if stager is not None:
+                stager.offload()
+
+    def prefill_projections(self, embeddings: Mapping[str, torch.Tensor]) -> None:
+        if not embeddings or self._adaln_cache is None or not self._offload_weights:
+            return
+        self._prepare_weight_stager(next(iter(embeddings.values())).device)
+        output_bytes_per_row = self.modality_num * self.expand_ratio * self.hidden_size * _BF16_DTYPE.itemsize
+        self._adaln_cache.prefill_projection(
+            self._cache_name, self.linear, embeddings, self._project_many, output_bytes_per_row=output_bytes_per_row
+        )
+
     def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
-        self._prepare_weight_stager(t_emb.device)
-
-        # The pruned table contains the coordinates of silu(time_embedder(t)),
-        # whereas the released path still needs the activation here.
-        def staged(compute: Callable[[], torch.Tensor]) -> torch.Tensor:
-            """Run ``compute`` with the projector on the device when offloaded.
-
-            AdaLN offload keeps the whole projector -- the column-parallel linear
-            and, on pruned checkpoints, the ``folded_bias`` buffer -- on a pinned
-            CPU master. Both are read by one projection, so the staging envelope
-            has to cover the bias add as well as the matmul; staging only around
-            the linear leaves the bias on the host and the add fails.
-            """
-            if self._weight_stager is None:
-                return compute()
-            self._weight_stager.load()
-            try:
-                return compute()
-            finally:
-                self._weight_stager.offload()
+        if self._online_checkpoint:
+            assert self._adaln_cache is not None
+            return self._adaln_cache.lookup_online(self._cache_name, t_emb)
+        if self._offload_weights and self._weight_stager is None:
+            self._prepare_weight_stager(t_emb.device)
 
         def project() -> torch.Tensor:
-            if self.pruned:
-                # This order is part of the checkpoint semantics: the folded bias
-                # carries most of the modulation and must not be rounded to BF16
-                # before addition.
-                def pruned() -> torch.Tensor:
-                    x = self.linear(t_emb.to(_BF16_DTYPE))[0]
-                    return (x.float() + self.folded_bias).to(x.dtype)
-
-                return staged(pruned)
-            x = nn.functional.silu(t_emb)
-
-            def released() -> torch.Tensor:
-                return self.linear(x.to(_BF16_DTYPE))[0]
-
-            return staged(released)
+            self._prepare_weight_stager(t_emb.device)
+            return self._project_many((t_emb,))[0]
 
         return (
             project()
@@ -1077,7 +1091,7 @@ class MiniMaxH3AdalnProj(nn.Module):
     def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
         use_cache_boundary = self._adaln_cache is not None and (
-            self._adaln_cache.max_bytes > 0 or self._offload_weights
+            self._adaln_cache.max_bytes > 0 or self._offload_weights or self._online_checkpoint
         )
         x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
         m = x.shape[0]
@@ -1204,7 +1218,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             video_layout=video_layout,
             vsa_prefix_segments=vsa_prefix_segments,
             reference_kv_state=reference_kv_state,
-            reference_kv_layer_index=self.layer_index,
+            reference_kv_layer_index=self.layer_index if reference_kv_state is not None else None,
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
