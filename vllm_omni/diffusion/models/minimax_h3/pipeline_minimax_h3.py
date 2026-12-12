@@ -4801,14 +4801,7 @@ class MiniMaxH3Pipeline(
                     for image in context["keyframe_images"]
                 ]
             with self._file_backed_vaes(encode_only=True):
-                cached = self._encode_visual_conditions(
-                    [
-                        image.resize((target.width, target.height), Image.Resampling.LANCZOS)
-                        for image in context["keyframe_images"]
-                    ],
-                    None,
-                    video_count=0,
-                )
+                cached = self._encode_visual_conditions(keyframe_images, None, video_count=0)
             context[_REFINE_KEYFRAME_CONDITION] = cached
         return cached
 

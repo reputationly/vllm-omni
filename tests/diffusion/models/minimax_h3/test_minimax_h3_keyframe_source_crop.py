@@ -140,3 +140,41 @@ def test_env_mode_constant_accepted() -> None:
     )
 
     assert MINIMAX_H3_KEYFRAME_RESIZE_SOURCE_CROP in MINIMAX_H3_KEYFRAME_RESIZE_MODES
+
+
+def test_latent_refine_encodes_the_strategy_prepared_keyframes() -> None:
+    """The refine-size keyframe encode must use the strategy's keyframes, not a plain stretch.
+
+    The 2026-12-02 sync kept the ``source_center_crop`` preparation in
+    ``_refine_keyframe_condition`` but encoded a LANCZOS stretch instead, so the
+    prepared list was computed and dropped.
+    """
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.minimax_h3.keyframes import prepare_fl2va_keyframes
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    width, height = 1344, 736
+    keyframes = [_bordered_image(1024, 1024), _bordered_image(864, 480)]
+    encoded: list[list[Image.Image]] = []
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.strategy = SimpleNamespace(fl2va_keyframe_resize_mode="source_center_crop")
+    pipeline._file_backed_vaes = lambda **_: nullcontext()
+
+    def encode(images, videos, *, video_count):
+        encoded.append(list(images))
+        return ("condition", [])
+
+    pipeline._encode_visual_conditions = encode
+    context = {"latent_upscale": SimpleNamespace(width=width, height=height), "keyframe_images": keyframes}
+
+    assert pipeline._refine_keyframe_condition(context) == ("condition", [])
+    expected = prepare_fl2va_keyframes(keyframes, width=width, height=height, mode="source_center_crop")
+    assert len(encoded) == 1 and len(encoded[0]) == len(expected)
+    for got, want in zip(encoded[0], expected):
+        assert got.size == want.size
+        assert list(got.getdata()) == list(want.getdata())
+    # Cached on the request context: a second output does not encode again.
+    pipeline._refine_keyframe_condition(context)
+    assert len(encoded) == 1
