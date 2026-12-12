@@ -573,7 +573,6 @@ class TestInt8OnlineLinearMethod:
         mock_deps["quant"].assert_called_once_with(layer.weight, scale=None)
 
 
-@pytest.mark.npu
 @npu_available
 class TestNPUInt8LinearMethod:
     qweight_mock = torch.randn((128, 64)).to(dtype=torch.int8)

@@ -668,7 +668,7 @@ class MiniMaxH3ImagePipeline(
         if not current_omni_platform.is_cuda_alike():
             return 0
         try:
-            return int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+            return int(current_omni_platform.get_device_memory()[1])
         except Exception:  # pragma: no cover - best effort only
             return 0
 
@@ -1105,7 +1105,7 @@ class MiniMaxH3ImagePipeline(
                 retry_budget,
             )
             if current_omni_platform.is_cuda_alike():
-                torch.cuda.empty_cache()
+                torch.accelerator.empty_cache()
             return self._generate(parsed, retry_budget)
 
     def _generate(self, parsed: dict[str, Any], reference_budget: int) -> DiffusionOutput:
