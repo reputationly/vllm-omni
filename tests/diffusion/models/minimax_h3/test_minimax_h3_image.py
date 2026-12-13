@@ -785,15 +785,16 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
     pipe._prefill_adaln = False
     pipe._online_adaln = False
     pipe._reuse_refined_text = False
+    pipe._reference_budget_auto = pipe._reference_total_pixels = 0
     pipe._resident_dit_layers_on_device = contextlib.nullcontext
     pipe._encode_references = lambda refs, grids, gen: [
         torch.full((h * w // 4, h3i._LATENT_CHANNELS * 4), 0.25, dtype=torch.float32) for h, w in grids
     ]
 
-    def _encode_text(prompt, references):
+    def _encode_text(prompt, references, reference_budget=0):
         base = float(len(prompt)) * 0.25
         hidden = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) * 0.05 + base
-        return hidden, torch.ones(4, dtype=torch.long)
+        return hidden, torch.ones(4, dtype=torch.long), 4, (0,)
 
     pipe._encode_text = _encode_text
     pipe.eval()
@@ -826,6 +827,12 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
         return out.output, pipe.transformer.embedder.token_refiner.calls, list(pipe.transformer.seen_refined_text)
 
     monkeypatch.setattr(h3i, "is_forward_context_available", lambda: False)
+    # Fork: H3-Image enforces the released request contract (references >= 128 px,
+    # output >= 655,360 px) and 2k/16mp billed bands. This test exercises refined-text
+    # reuse on a tiny stub, so lift these checks instead of inflating the stub.
+    monkeypatch.setattr(h3i, "MINIMAX_H3_IMAGE_REFERENCE_MIN_SIDE", 1)
+    monkeypatch.setattr(h3i, "MINIMAX_H3_IMAGE_MIN_OUTPUT_AREA", 1)
+    monkeypatch.setattr(h3i, "MINIMAX_H3_IMAGE_BILLABLE_AREA_BANDS", (("test", 0, 10**12),))
     req1 = _make_edit_req("turn the bike red", "edit-1")
     out_off, calls_off, slots_off = _run(req1, reuse=False)
     out_on, calls_on, slots_on = _run(req1, reuse=True)
