@@ -87,6 +87,7 @@ from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.errors import OmniClientError, client_error_from_metadata, is_client_error_status
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from vllm_omni.metrics.definitions import SCHEDULER_QUEUE_WAIT_MS
+from vllm_omni.metrics.execution import EXECUTION_METRICS_KEY, engine_runtime, execution_facts, num_tensor_frames
 from vllm_omni.metrics.utils import (
     diffusion_scheduler_waiting_metrics,
     extract_diffusion_denoise_ms,
@@ -95,6 +96,7 @@ from vllm_omni.metrics.utils import (
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.outputs import OmniRequestOutput
 
 logger = init_logger(__name__)
@@ -420,6 +422,9 @@ class DiffusionEngine:
             self._init_runtime_state()
             self._init_execute_fn()
             self._log_execution_mode(od_config)
+            self._execution_runtime = (
+                engine_runtime(od_config) if getattr(od_config, "enable_execution_summary", False) is True else None
+            )
         except Exception:
             # close() cannot be used because runtime synchronization state may not exist yet.
             scheduler_to_close = getattr(self, "scheduler", None)
@@ -641,6 +646,8 @@ class DiffusionEngine:
         exec_start_time = time.perf_counter()
         request_id = self._add_prepared_request(request)
         generator = self.get_output_stream(request_id)
+        log_execution = getattr(getattr(self, "od_config", None), "enable_execution_summary", False) is True
+        num_streamed_frames = 0
         async for output in generator:
             output_ready_wait_time = output.output_ready_wait_time
             # The stream now materializes async outputs before yielding. Keep
@@ -655,6 +662,11 @@ class DiffusionEngine:
                 # abort/error paths, which do not produce formatted outputs.
                 setattr(exc, "diffusion_metrics", scheduler_metrics)
                 raise
+            execution = None
+            if log_execution:
+                execution, num_streamed_frames = self._execution_facts(
+                    request, output, formatted_outputs, num_streamed_frames
+                )
             postprocess_time = time.perf_counter() - postprocess_start_time
             step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
             logger.debug(
@@ -668,7 +680,7 @@ class DiffusionEngine:
                 step_total_ms,
             )
             for request_output in formatted_outputs:
-                metrics_update = {
+                metrics_update: dict[str, float | dict[str, Any]] = {
                     "preprocess_time_ms": preprocess_time * 1000,
                     "diffusion_engine_exec_time_ms": exec_total_time * 1000,
                     "output_ready_wait_time_ms": output_ready_wait_time * 1000,
@@ -686,8 +698,29 @@ class DiffusionEngine:
                 kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
                 if kv_recv_ms > 0:
                     metrics_update["kv_recv_time_ms"] = kv_recv_ms
+                if execution is not None:
+                    metrics_update[EXECUTION_METRICS_KEY] = execution
                 request_output.metrics.update(metrics_update)
             yield formatted_outputs
+
+    def _execution_facts(
+        self,
+        request: OmniDiffusionRequest,
+        output: DiffusionOutput,
+        formatted_outputs: list[OmniRequestOutput],
+        num_streamed_frames: int,
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Execution summary facts of the final output; never fails the request."""
+        try:
+            if not output.finished:
+                return None, num_streamed_frames + num_tensor_frames(output)
+            clip_frames = num_streamed_frames + num_tensor_frames(output) if num_streamed_frames else None
+            runtime = getattr(self, "_execution_runtime", None)
+            facts = execution_facts(request, output, formatted_outputs, self.od_config, runtime, clip_frames)
+            return facts, num_streamed_frames
+        except Exception:
+            logger.warning("Failed to build the execution summary for %s", request.request_id, exc_info=True)
+            return None, num_streamed_frames
 
     async def step(self, request: OmniDiffusionRequest) -> list[OmniRequestOutput]:
         """Deprecated compatibility wrapper over ``step_streaming()``.
@@ -1601,8 +1634,11 @@ class DiffusionEngine:
         Returns:
             The ``DiffusionEngine`` (sub)class to instantiate.
         """
-        backend = getattr(config, "engine_backend", "default") or "default"
+        return DiffusionEngine._resolve_engine_backend(getattr(config, "engine_backend", "default"))
 
+    @staticmethod
+    def _resolve_engine_backend(backend: str | type | None) -> type[DiffusionEngine]:
+        backend = backend or "default"
         if isinstance(backend, type):
             if not issubclass(backend, DiffusionEngine):
                 raise TypeError(f"engine_backend must be a DiffusionEngine subclass. Got {backend}.")
@@ -1620,6 +1656,28 @@ class DiffusionEngine:
                 raise TypeError(f"engine_backend must resolve to a DiffusionEngine subclass. Got {engine_class}.")
             return engine_class
         raise ValueError(f"Unknown engine_backend: {backend!r}")
+
+    @staticmethod
+    def resolve_model_runner_class(
+        *, engine_backend: str | type | None, diffusion_model_runner_cls: str | None
+    ) -> type[DiffusionModelRunner]:
+        """Select the runner from the explicit override, engine default, or platform."""
+        from vllm_omni.platforms import current_omni_platform
+
+        # Guard against non-string values such as unconfigured test mocks.
+        if isinstance(diffusion_model_runner_cls, str) and diffusion_model_runner_cls:
+            return resolve_obj_by_qualname(diffusion_model_runner_cls)
+
+        try:
+            engine_class = DiffusionEngine._resolve_engine_backend(engine_backend)
+        except (ImportError, AttributeError, TypeError, ValueError):
+            logger.warning("engine_backend resolution failed; using platform diffusion runner", exc_info=True)
+        else:
+            engine_runner = engine_class.default_diffusion_model_runner_cls
+            if isinstance(engine_runner, str) and engine_runner:
+                return resolve_obj_by_qualname(engine_runner)
+
+        return resolve_obj_by_qualname(current_omni_platform.get_diffusion_model_runner_cls())
 
     @staticmethod
     def make_engine(
@@ -2157,6 +2215,23 @@ class DiffusionEngine:
             shapes.append((height, width, frames))
         return shapes
 
+    def warmup_attention_strategy(self, requests):
+        """Warm every layout using representative requests before admitting traffic.
+
+        Warmup covers the supplied request shapes and every reachable layout.
+        Call while no other generation requests are being submitted.
+        """
+        self.collective_rpc(method="attention_strategy_warmup", args=(True,))
+        try:
+            for request in requests:
+                output = self.add_req_and_wait_for_response(request)
+                if output.error:
+                    raise RuntimeError(f"Attention strategy warmup failed: {output.error}")
+        finally:
+            status = self.collective_rpc(method="attention_strategy_warmup", args=(False,))
+        logger.info("Attention strategy warmup evidence: %s", status)
+        return status
+
     def _dummy_run(self):
         """Warm up the model, one pass per configured shape.
 
@@ -2166,7 +2241,8 @@ class DiffusionEngine:
         enough: compilation keys on tensor shapes, not on step count.
         """
         shapes = self._parse_warmup_shapes(getattr(self.od_config, "diffusion_warmup_shapes", None))
-        for index, (height, width, num_frames) in enumerate(shapes, start=1):
+        requests = []
+        for height, width, num_frames in shapes:
             req = self._make_dummy_request(
                 height=height,
                 width=width,
@@ -2180,10 +2256,16 @@ class DiffusionEngine:
             if req is None:
                 logger.info("Skipping dummy warmup run (num_frames=0)")
                 return
+            requests.append((req, height, width, num_frames))
+        if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
+            logger.info("dummy run to warm up the model (%d attention-strategy shapes)", len(requests))
+            self.warmup_attention_strategy([req for req, *_ in requests])
+            return
+        for index, (req, height, width, num_frames) in enumerate(requests, start=1):
             logger.info(
                 "dummy run to warm up the model (%d/%d: %dx%d, %s frames)",
                 index,
-                len(shapes),
+                len(requests),
                 width,
                 height,
                 num_frames if num_frames is not None else "model-default",
@@ -2192,7 +2274,7 @@ class DiffusionEngine:
             output = self.add_req_and_wait_for_response(req)
             if output.error:
                 raise RuntimeError(f"Dummy run failed: {output.error}")
-            logger.info("warmup shape %d/%d took %.1fs", index, len(shapes), time.perf_counter() - started)
+            logger.info("warmup shape %d/%d took %.1fs", index, len(requests), time.perf_counter() - started)
 
     def _submit_rpc(
         self,

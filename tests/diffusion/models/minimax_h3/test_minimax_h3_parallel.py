@@ -99,6 +99,7 @@ def test_pruned_adaln_skips_silu_and_adds_folded_bias_in_fp32():
     # projection; `__new__` skips it, and `_project`/`forward` read all of these.
     projection._adaln_cache = None
     projection._offload_weights = False
+    projection._online_checkpoint = False
     projection._cache_name = "test.linear"
     projection._weight_stager = None
     projection._host_signature = None

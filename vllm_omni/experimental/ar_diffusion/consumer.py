@@ -8,8 +8,8 @@ import copy
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+from vllm_omni.diffusion.data import ARDiffusionChunkMetadata
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
-    ARDiffusionChunkMetadata,
     ARDiffusionTickRequest,
 )
 from vllm_omni.inputs.data import (

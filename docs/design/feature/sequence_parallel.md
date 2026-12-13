@@ -136,6 +136,27 @@ serving measurements separately from traces, and include packing/unpacking
 copies when comparing communication costs. Enabling the option on another
 platform does not establish correctness or a performance gain for that backend.
 
+### Fused ROCm staging (experimental)
+
+For packed exchanges on ROCm, also set
+`VLLM_OMNI_ROCM_FUSED_QKV_PACK=1` before worker startup to enable optional
+Triton layout kernels. Both `VLLM_OMNI_PACKED_QKV` and the fusion option
+default to off; use the same values on every Ulysses rank.
+
+One pack kernel replaces three input copies, and one unpack kernel replaces
+three output materializations. The destination-major wire layout, payload,
+ordinary collective, reverse output exchange, precision and attention
+arithmetic stay unchanged. Projection GEMMs are not fused.
+
+The fusion requires BF16, FP16, FP32 or int32 ROCm inference tensors with
+positive strides, no lazy negative/conjugate views, and bounded signed-32-bit
+wire and address spans. Unsupported inputs or missing Triton retain the
+portable packed staging path. The option does not override transport
+selection or head-chunk overlap routing.
+
+Assess fused staging against the same packed exchange with only the fusion
+switch changed.
+
 ---
 
 ## UAA Mode (Experimental)
@@ -244,7 +265,7 @@ class MyTransformer(nn.Module):
 
 If your `forward()` contains inline tensor operations, **extract them into submodules**.
 
-**Example: Z-Image concatenates image + text features inline**
+#### Example: Z-Image concatenates image + text features inline
 
 ```python
 # ❌ BAD: Inline operation - hooks cannot intercept
@@ -293,7 +314,7 @@ Create a class-level `_sp_plan` dictionary specifying where to shard/gather tens
 
 Typically, there are two patterns for diffusion models:
 
-**Pattern 1: Shard at first block, gather at output projection**
+#### Pattern 1: Shard at first block, gather at output projection
 
 Most common pattern for standard transformers:
 
@@ -313,7 +334,7 @@ class StandardTransformer(nn.Module):
     }
 ```
 
-**Pattern 2: Shard RoPE embeddings separately**
+#### Pattern 2: Shard RoPE embeddings separately
 
 When RoPE is computed in a separate module:
 
@@ -512,7 +533,7 @@ _sp_plan = {
 2. If the model already uses `_sp_plan` token padding and the attention backend supports `attention_mask`, set `auto_pad=True` and add attention-mask plumbing.
 
 > **Experimental Feature:** `ulysses_mode="advanced_uaa"` is experimental. It is intended to relax Ulysses divisibility constraints, but hybrid Ulysses + Ring still requires equal post-Ulysses sequence lengths inside each ring group.
-
+>
 > **Experimental Feature:** `auto_pad=True` is an experimental feature and may be changed in the future. We plan to improve this solution to involve minimal changes to model files. More details are [here](https://github.com/vllm-project/vllm-omni/issues/1324).
 
 **Constraints of auto_pad:**

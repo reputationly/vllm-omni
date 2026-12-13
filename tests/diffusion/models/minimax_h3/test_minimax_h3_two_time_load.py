@@ -72,6 +72,7 @@ class _Config:
             vae_patch_parallel_size=1,
             use_hsdp=False,
             hsdp_shard_size=-1,
+            hsdp_shard_layers=-1,
             hsdp_replicate_size=1,
             vae_parallel_mode="tile",
         )
