@@ -142,8 +142,6 @@ jobs:
             ${{ env.GHCR_REPO }}:${{ steps.tags.outputs.version }}
             ${{ env.DOCKERHUB_REPO }}:${{ github.event.inputs.dest_tag }}
             ${{ env.DOCKERHUB_REPO }}:${{ steps.tags.outputs.version }}
-            ${{ env.ACR_REPO }}:${{ github.event.inputs.dest_tag }}
-            ${{ env.ACR_REPO }}:${{ steps.tags.outputs.version }}
           # buildcache 也放 ghcr:缓存推送同样不该跨境(它按 mode=max 推,量不小)。
           cache-from: type=registry,ref=${{ env.GHCR_REPO }}:buildcache
           cache-to: type=registry,ref=${{ env.GHCR_REPO }}:buildcache,mode=max
