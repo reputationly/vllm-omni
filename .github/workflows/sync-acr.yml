@@ -1,0 +1,63 @@
+name: Sync vLLM-Omni image to ACR
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'GHCR/ACR immutable tag to sync'
+        required: true
+        default: 'arm64-a100-20261213-1153-b2c4e606'
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  ACR_REGISTRY: crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com
+  ACR_REPO: crpi-xzr81d0490mc3794.cn-shanghai.personal.cr.aliyuncs.com/reputationly/vllm-omni
+  GHCR_REPO: ghcr.io/reputationly/vllm-omni
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Aliyun ACR (with retry)
+        shell: bash
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          for i in 1 2 3 4 5; do
+            if echo "$ACR_PASSWORD" | docker login "$ACR_REGISTRY" -u "$ACR_USERNAME" --password-stdin; then
+              echo "ACR 登录成功(第 $i 次尝试)"; exit 0
+            fi
+            echo "ACR 登录失败,第 $i 次,20s 后重试"; sleep 20
+          done
+          exit 1
+
+      - name: Pull GHCR image
+        run: docker pull "$GHCR_REPO:${{ inputs.image_tag }}"
+
+      - name: Tag and push to ACR
+        shell: bash
+        run: |
+          docker tag "$GHCR_REPO:${{ inputs.image_tag }}" "$ACR_REPO:${{ inputs.image_tag }}"
+          docker tag "$GHCR_REPO:${{ inputs.image_tag }}" "$ACR_REPO:arm64-a100-latest"
+          echo "Pushing immutable tag..."
+          timeout 45m docker push "$ACR_REPO:${{ inputs.image_tag }}" || { echo "immutable push failed/timed out"; exit 1; }
+          echo "Pushing latest tag..."
+          timeout 10m docker push "$ACR_REPO:arm64-a100-latest" || { echo "latest push failed/timed out"; exit 1; }
+
+      - name: Summary
+        run: |
+          echo "### ACR sync attempted"
+          echo "- \`${ACR_REPO}:${{ inputs.image_tag }}\`"
+          echo "- \`${ACR_REPO}:arm64-a100-latest\`"
