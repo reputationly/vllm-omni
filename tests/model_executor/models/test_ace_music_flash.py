@@ -689,3 +689,16 @@ def test_config_factory_model_fallback_limited_to_registered_pipelines(tmp_path)
     other_dir.mkdir()
     (other_dir / "config.json").write_text(json.dumps({"model": "unrelated-string"}), encoding="utf-8")
     assert StageConfigFactory.try_infer_model_type(str(other_dir), trust_remote_code=False) == "qwen3_tts"
+
+
+def test_acoustic_torch_compile_env_switch(monkeypatch) -> None:
+    from vllm_omni.model_executor.models.ace_music_flash import acoustic
+
+    monkeypatch.delenv("VLLM_OMNI_ACE_MUSIC_DISABLE_TORCH_COMPILE", raising=False)
+    assert acoustic._torch_compile_enabled() is True
+
+    monkeypatch.setenv("VLLM_OMNI_ACE_MUSIC_DISABLE_TORCH_COMPILE", "1")
+    assert acoustic._torch_compile_enabled() is False
+
+    monkeypatch.setenv("VLLM_OMNI_ACE_MUSIC_DISABLE_TORCH_COMPILE", "0")
+    assert acoustic._torch_compile_enabled() is True

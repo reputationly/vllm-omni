@@ -10,6 +10,7 @@ maintains per-request :class:`Timeline` state keyed by ``req_id``, and emits del
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,19 @@ from .timeline import (
 logger = init_logger(__name__)
 
 OUTPUT_CHANNELS = 2
+
+
+def _torch_compile_enabled() -> bool:
+    """Whether the acoustic DiT / decoder may use torch.compile + CUDA graphs.
+
+    Upstream defaults to on. On some hosts (e.g. A100-40GB + vLLM 0.35) the
+    first-request torch.compile of the 2B DiT is so slow that the request looks
+    hung (measured >15 min, CPU-bound, GPU idle). Set
+    ``VLLM_OMNI_ACE_MUSIC_DISABLE_TORCH_COMPILE=1`` to run the acoustic stage
+    eager instead.
+    """
+    raw = os.environ.get("VLLM_OMNI_ACE_MUSIC_DISABLE_TORCH_COMPILE", "")
+    return raw.strip().lower() not in {"1", "true", "yes", "on"}
 
 
 def _meta_int(value: object, default: int = 0) -> int:
@@ -160,18 +174,24 @@ class AceMusicFlashAcousticForConditionalGeneration(nn.Module):
     def _load_components(self) -> set[str]:
         root = self._resolve_root()
         device = self.vllm_config.device_config.device
+        compile_enabled = _torch_compile_enabled()
         self.dit = AceMusicFlashDiT(
             root / "dit",
             device=device,
-            use_compile=True,
-            use_cudagraph=True,
+            use_compile=compile_enabled,
+            use_cudagraph=compile_enabled,
         )
         self.decoder = AceMusicFlashAudioDecoder(
             root / "decoder",
             device=device,
-            use_compile=True,
+            use_compile=compile_enabled,
             max_chunk_batch=2,
         )
+        if not compile_enabled:
+            logger.info(
+                "ACE-Music-V1-Flash torch.compile/CUDA graph disabled by "
+                "VLLM_OMNI_ACE_MUSIC_DISABLE_TORCH_COMPILE; running acoustic stage eager"
+            )
         self._loaded = True
         loaded = {f"dit.{name}" for name, _ in self.dit.named_parameters()}
         loaded |= {f"decoder.{name}" for name, _ in self.decoder.named_parameters()}
