@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -36,10 +37,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--prompt-file", default="global_text.txt")
     ap.add_argument("--audio", default="audio_3seg.wav")
     ap.add_argument("--image", default="reference.jpg")
+    ap.add_argument("--output-name", default="output.mp4")
     return ap.parse_args()
 
 
 def main() -> None:
+    t_script = time.perf_counter()
     args = parse_args()
     inp = Path(args.input_dir)
     out = Path(args.output)
@@ -97,13 +100,20 @@ def main() -> None:
         dt = time.perf_counter() - t0
         output = result[0] if isinstance(result, list) else result
 
-        frames = np.asarray(output.images[0] if isinstance(output.images, list) else output.images)
-        while frames.ndim > 4:
-            frames = frames[0]
+        frames_file = os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE")
+        if frames_file:
+            # The worker streamed the frames to a memmap; the API result only
+            # carries a tiny placeholder.
+            frames = np.load(frames_file, mmap_mode="r")
+        else:
+            frames = np.asarray(output.images[0] if isinstance(output.images, list) else output.images)
+            while frames.ndim > 4:
+                frames = frames[0]
         mm = output.multimodal_output or {}
+        scale = 255.0 if frames.dtype == np.uint8 else 1.0
         print(
             f"[realita-smoke] generate {dt:.1f}s frames={frames.shape} dtype={frames.dtype} "
-            f"std={float(frames.std()):.4f} min={float(frames.min()):.3f} max={float(frames.max()):.3f}",
+            f"std={float(frames.std()) / scale:.4f} min={float(frames.min()):.3f} max={float(frames.max()):.3f}",
             flush=True,
         )
 
@@ -122,7 +132,8 @@ def main() -> None:
             fps=fps,
             audio_sample_rate=sample_rate,
         )
-        (out / "27_refa2v_3seg.mp4").write_bytes(mp4)
+        (out / args.output_name).write_bytes(mp4)
+        post_generate_seconds = time.perf_counter() - t0 - dt
 
         summary = {
             "model": args.model,
@@ -132,14 +143,18 @@ def main() -> None:
             "height": args.height,
             "num_frames": int(frames.shape[0]),
             "frames_dtype": str(frames.dtype),
-            "frames_std": float(frames.std()),
+            "frames_std": float(frames.std()) / scale,
+            "pixel_dtype": str(frames.dtype),
             "fps": fps,
             "audio_sample_rate": sample_rate,
             "audio_shape": list(np.asarray(audio).shape) if audio is not None else None,
             "generate_seconds": dt,
+            "post_generate_seconds": post_generate_seconds,
+            "total_seconds": time.perf_counter() - t_script,
             "segments": len(segments),
             "steps": args.steps,
             "mp4_bytes": len(mp4),
+            "frames_file": frames_file,
         }
         (out / "summary.json").write_text(json.dumps(summary, indent=2))
         print(json.dumps(summary, indent=2), flush=True)

@@ -10,6 +10,8 @@ The streaming plan, K/V cache, scheduler, VAE codecs and request schedule follow
 from __future__ import annotations
 
 import json
+import os
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import groupby
@@ -88,8 +90,14 @@ def get_sensenova_realita_post_process_func(od_config: OmniDiffusionConfig) -> C
         if not (isinstance(output, tuple) and len(output) == 4):
             return output
         video, waveform, sample_rate, fps = output
+        if video.dtype == torch.uint8:
+            # Low-memory path: generate() already holds this in the [T, H, W, 3]
+            # layout the formatter expects, so no 4x-sized float copy is made.
+            frames = video[None].numpy()
+        else:
+            frames = video.permute(0, 2, 3, 4, 1).float().numpy()
         return {
-            "video": video.permute(0, 2, 3, 4, 1).float().numpy(),
+            "video": frames,
             "audio": waveform,
             "audio_sample_rate": sample_rate,
             "fps": fps,
@@ -544,6 +552,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         video_chunks: list[torch.Tensor] = []
         audio_chunks: list[torch.Tensor] = []
         active_segment = None
+        denoise_start = time.time()
         try:
             for chunk_index in range(plan.num_chunks):
                 segment = plan.segment_index(chunk_index)
@@ -580,6 +589,12 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 cache.finish_chunk(chunk_index)
                 video_chunks.append(state.video.detach().clone())
                 audio_chunks.append(state.audio.detach().clone())
+                if self._dit_rank == 0 and (chunk_index % 10 == 0 or chunk_index == plan.num_chunks - 1):
+                    print(
+                        f"[realita] chunk {chunk_index + 1}/{plan.num_chunks} "
+                        f"elapsed {time.time() - denoise_start:.1f}s",
+                        flush=True,
+                    )
 
             # The DiT is idle while the video VAE decodes; park it on host so the
             # decoder only competes with the remaining activations.
@@ -590,9 +605,41 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             audio_decoder = self.codecs.create_audio_decoder(plan.num_audio_latents)
             video: torch.Tensor | None = None
             written = 0
+            # The float32 [1,3,T,H,W] video is 26.6 GiB for the full 26-segment
+            # sample, on every TP rank. Opt into a uint8 [T,H,W,3] buffer for long
+            # runs (6.6 GiB) so four ranks stay inside the host's 251 GiB.
+            uint8_output = os.environ.get("VLLM_OMNI_REALITA_UINT8_OUTPUT", "0") == "1"
+            # Even the uint8 buffer is copied several times while the result travels
+            # worker -> engine -> Omni (the 26-segment run OOM-killed the runner at
+            # 251 GiB). When this file is set, rank 0 streams the decoded [T,H,W,3]
+            # uint8 frames straight into an .npy memmap and the API result keeps
+            # only a tiny placeholder.
+            frames_file = os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE") or None
+            frames_mmap = None
 
             def store(frames: torch.Tensor) -> None:
-                nonlocal video, written
+                nonlocal video, written, frames_mmap
+                if frames_file is not None:
+                    if self._dit_rank != 0:
+                        return
+                    chunk = (frames.clamp(0, 1) * 255).to(torch.uint8).permute(0, 2, 3, 4, 1)[0].contiguous()
+                    if frames_mmap is None:
+                        frames_mmap = np.lib.format.open_memmap(
+                            frames_file,
+                            mode="w+",
+                            dtype=np.uint8,
+                            shape=(prepared.num_frames, chunk.shape[1], chunk.shape[2], 3),
+                        )
+                    frames_mmap[written : written + chunk.shape[0]] = chunk.cpu().numpy()
+                    written += chunk.shape[0]
+                    return
+                if uint8_output:
+                    chunk = (frames.clamp(0, 1) * 255).to(torch.uint8).permute(0, 2, 3, 4, 1)[0].contiguous()
+                    if video is None:
+                        video = torch.empty((prepared.num_frames, chunk.shape[1], chunk.shape[2], 3), dtype=torch.uint8)
+                    video[written : written + chunk.shape[0]].copy_(chunk)
+                    written += chunk.shape[0]
+                    return
                 if video is None:
                     video = torch.empty((*frames.shape[:2], prepared.num_frames, *frames.shape[3:]), dtype=frames.dtype)
                 video[:, :, written : written + frames.shape[2]].copy_(frames)
@@ -606,6 +653,16 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             for rows in audio_chunks:
                 audio_outputs.extend(audio.cpu() for _, audio in audio_decoder.push(rows))
             audio_outputs.append(audio_decoder.finish()[1].cpu())
+            if frames_file is not None:
+                if self._dit_rank == 0:
+                    if frames_mmap is None or written != prepared.num_frames:
+                        raise RuntimeError(
+                            f"decoded {written} frames into {frames_file}, expected {prepared.num_frames}"
+                        )
+                    frames_mmap.flush()
+                del frames_mmap
+                frames_mmap = None
+                video = torch.zeros((1, 8, 8, 3), dtype=torch.uint8)
             return video, torch.cat(audio_outputs, dim=-1)
         finally:
             cache.clear()
@@ -617,8 +674,13 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         if req.is_dummy_run():
             return [DiffusionOutput(output=torch.zeros(1, 3, 1, 8, 8))]
         batch, seed, steps = self._request(req)
-        video, audio = self.generate(self.preprocess(batch), seed, steps)
-        samples = round(video.shape[2] * AUDIO_SAMPLE_RATE / FPS)
+        prepared = self.preprocess(batch)
+        video, audio = self.generate(prepared, seed, steps)
+        if os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE"):
+            num_frames = prepared.num_frames
+        else:
+            num_frames = video.shape[0] if video.dtype == torch.uint8 else video.shape[2]
+        samples = round(num_frames * AUDIO_SAMPLE_RATE / FPS)
         waveform = audio[0, :, :samples].float()
         if waveform.shape[-1] < samples:
             waveform = torch.nn.functional.pad(waveform, (0, samples - waveform.shape[-1]))
