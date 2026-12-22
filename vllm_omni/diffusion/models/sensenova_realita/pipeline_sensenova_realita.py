@@ -171,6 +171,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 raise ValueError(f"SenseNova-Realita runs on one GPU; received {name}={getattr(parallel, name)}")
         _, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
+        self._dit_world = dit_world
         self.text_encoder_tp_size = int(getattr(parallel, "text_encoder_tp_size", 1) or 1)
         if self.text_encoder_tp_size < 1 or self.text_encoder_tp_size > dit_world:
             raise ValueError(f"text_encoder_tp_size must be in [1, {dit_world}], got {self.text_encoder_tp_size}")
@@ -237,6 +238,79 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         # clears its derived AdaLN cache, which is exactly what a move requires.
         self.transformer.to(device)
         torch.accelerator.empty_cache()
+
+    def _decode_video_parallel(self, video_chunks, prepared: PreparedInput, video_decoder, frames_file: str) -> int:
+        """Decode the video's 7-latent windows across the TP ranks.
+
+        All ranks used to decode every window themselves: the 768p full sample
+        spends ~8-9 minutes there on a 40G A100. Each rank now owns a contiguous
+        slice of windows and writes the final uint8 [T,H,W,3] frames straight
+        into the shared .npy memmap. Only the 3 block boundaries need the
+        previous window's 5-frame tail, exchanged through tiny files.
+        """
+        rank = self._dit_rank
+        world = self._dit_world
+        rows = torch.cat(video_chunks, dim=1)
+        rows_per_frame = video_decoder.rows_per_frame
+        window_rows = 7 * rows_per_frame
+        stride_rows = 5 * rows_per_frame
+        num_windows = (rows.shape[1] - window_rows) // stride_rows + 1
+        if num_windows * 17 + 5 != prepared.num_frames:
+            raise RuntimeError(f"window schedule yields {num_windows * 17 + 5} frames, expected {prepared.num_frames}")
+        height = int(prepared.geometry[1]) * 16
+        width = int(prepared.geometry[2]) * 16
+        if rank == 0:
+            created = np.lib.format.open_memmap(
+                frames_file,
+                mode="w+",
+                dtype=np.uint8,
+                shape=(prepared.num_frames, height, width, 3),
+            )
+            created.flush()
+            del created
+        dist.barrier()
+        frames_mmap = np.load(frames_file, mmap_mode="r+")
+
+        def to_uint8(frames: torch.Tensor) -> np.ndarray:
+            return (frames.clamp(0, 1) * 255).to(torch.uint8).permute(0, 2, 3, 4, 1)[0].cpu().numpy()
+
+        base, remainder = divmod(num_windows, world)
+        start = rank * base + min(rank, remainder)
+        end = start + base + (1 if rank < remainder else 0)
+        pending_tail = None
+        first_primary = None
+        for window_index in range(start, end):
+            window = rows[:, window_index * stride_rows : window_index * stride_rows + window_rows]
+            decoded = video_decoder._decode_window(window)
+            primary = decoded[:, :, 3:20]
+            tail = decoded[:, :, 23:28]
+            if window_index == start and start > 0:
+                # Wait for the previous rank's final tail before blending this block's first window.
+                first_primary = primary
+            else:
+                if pending_tail is not None:
+                    primary = self.codecs.vae._blend(pending_tail, primary, 5, dim=-3)
+                frames_mmap[window_index * 17 : window_index * 17 + 17] = to_uint8(
+                    self.codecs.postprocess_video(primary)
+                )
+            pending_tail = tail
+        tail_path = f"{frames_file}.rank{rank}.tail.pt"
+        if pending_tail is not None:
+            torch.save(pending_tail.detach().cpu(), tail_path)
+        dist.barrier()
+        if first_primary is not None:
+            previous = torch.load(f"{frames_file}.rank{rank - 1}.tail.pt", map_location=self.device)
+            primary = self.codecs.vae._blend(previous, first_primary, 5, dim=-3)
+            frames_mmap[start * 17 : start * 17 + 17] = to_uint8(self.codecs.postprocess_video(primary))
+        if end == num_windows and pending_tail is not None:
+            frames_mmap[num_windows * 17 : num_windows * 17 + 5] = to_uint8(self.codecs.postprocess_video(pending_tail))
+        frames_mmap.flush()
+        dist.barrier()
+        try:
+            os.remove(tail_path)
+        except FileNotFoundError:
+            pass
+        return num_windows * 17 + 5
 
     def _request(self, req: DiffusionRequestBatch) -> tuple[dict[str, Any], int, int]:
         """Mirror the official manifest reader: the segment schedule, cut to the driving audio."""
@@ -645,23 +719,28 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 video[:, :, written : written + frames.shape[2]].copy_(frames)
                 written += frames.shape[2]
 
-            for rows in video_chunks:
-                for frames in video_decoder.push(rows):
-                    store(frames)
-            store(video_decoder.finish())
+            parallel_video_decode = frames_file is not None and self._dit_world > 1
+            if parallel_video_decode:
+                written = self._decode_video_parallel(video_chunks, prepared, video_decoder, frames_file)
+            else:
+                for rows in video_chunks:
+                    for frames in video_decoder.push(rows):
+                        store(frames)
+                store(video_decoder.finish())
             audio_outputs: list[torch.Tensor] = []
             for rows in audio_chunks:
                 audio_outputs.extend(audio.cpu() for _, audio in audio_decoder.push(rows))
             audio_outputs.append(audio_decoder.finish()[1].cpu())
             if frames_file is not None:
-                if self._dit_rank == 0:
-                    if frames_mmap is None or written != prepared.num_frames:
-                        raise RuntimeError(
-                            f"decoded {written} frames into {frames_file}, expected {prepared.num_frames}"
-                        )
-                    frames_mmap.flush()
-                del frames_mmap
-                frames_mmap = None
+                if written != prepared.num_frames:
+                    raise RuntimeError(f"decoded {written} frames into {frames_file}, expected {prepared.num_frames}")
+                if not parallel_video_decode:
+                    if self._dit_rank == 0:
+                        if frames_mmap is None:
+                            raise RuntimeError(f"no frames were written into {frames_file}")
+                        frames_mmap.flush()
+                    del frames_mmap
+                    frames_mmap = None
                 video = torch.zeros((1, 8, 8, 3), dtype=torch.uint8)
             return video, torch.cat(audio_outputs, dim=-1)
         finally:

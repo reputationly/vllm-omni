@@ -38,6 +38,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--audio", default="audio_3seg.wav")
     ap.add_argument("--image", default="reference.jpg")
     ap.add_argument("--output-name", default="output.mp4")
+    ap.add_argument("--distributed-executor-backend", default=None, choices=["ray", "mp", "uni"])
     return ap.parse_args()
 
 
@@ -70,6 +71,18 @@ def main() -> None:
     )
 
     t_construct = time.perf_counter()
+    extra_omni_kwargs = {}
+    if args.distributed_executor_backend:
+        extra_omni_kwargs["distributed_executor_backend"] = args.distributed_executor_backend
+        if args.distributed_executor_backend == "ray":
+            extra_omni_kwargs["num_gpus"] = args.tp
+            # Ray's executor calls ray.init() from the orchestrator thread; with
+            # Ray 2.61 that block hangs in CoreWorker construction. Initialize
+            # the driver connection up front on the main thread instead.
+            import ray
+
+            if not ray.is_initialized():
+                ray.init(address=os.environ.get("RAY_ADDRESS"), ignore_reinit_error=True)
     omni = Omni(
         model=args.model,
         model_class_name="SenseNovaRealitaPipeline",
@@ -79,6 +92,7 @@ def main() -> None:
         enable_diffusion_pipeline_profiler=True,
         stage_init_timeout=1800,
         init_timeout=1800,
+        **extra_omni_kwargs,
     )
     print(f"[realita-smoke] Omni init {time.perf_counter() - t_construct:.1f}s", flush=True)
 
@@ -111,9 +125,14 @@ def main() -> None:
                 frames = frames[0]
         mm = output.multimodal_output or {}
         scale = 255.0 if frames.dtype == np.uint8 else 1.0
+        # Full-array std on the 6.6 GB 26-segment video made numpy materialize a
+        # float64 copy (~5 min of the post run). Sample up to 64 frames instead.
+        stats_stride = max(1, int(frames.shape[0]) // 64)
+        stats_frames = frames[::stats_stride]
+        frames_std = float(stats_frames.std()) / scale
         print(
             f"[realita-smoke] generate {dt:.1f}s frames={frames.shape} dtype={frames.dtype} "
-            f"std={float(frames.std()) / scale:.4f} min={float(frames.min()):.3f} max={float(frames.max()):.3f}",
+            f"std={frames_std:.4f} min={float(stats_frames.min()):.3f} max={float(stats_frames.max()):.3f}",
             flush=True,
         )
 
@@ -143,7 +162,8 @@ def main() -> None:
             "height": args.height,
             "num_frames": int(frames.shape[0]),
             "frames_dtype": str(frames.dtype),
-            "frames_std": float(frames.std()) / scale,
+            "frames_std": frames_std,
+            "frames_std_sampled": stats_stride > 1,
             "pixel_dtype": str(frames.dtype),
             "fps": fps,
             "audio_sample_rate": sample_rate,
