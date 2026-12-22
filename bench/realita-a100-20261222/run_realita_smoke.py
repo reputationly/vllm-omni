@@ -39,6 +39,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--image", default="reference.jpg")
     ap.add_argument("--output-name", default="output.mp4")
     ap.add_argument("--distributed-executor-backend", default=None, choices=["ray", "mp", "uni"])
+    ap.add_argument("--compile", action="store_true", help="let vLLM-Omni torch.compile the Realita transformer loop")
     return ap.parse_args()
 
 
@@ -87,7 +88,7 @@ def main() -> None:
         model=args.model,
         model_class_name="SenseNovaRealitaPipeline",
         parallel_config=parallel,
-        enforce_eager=True,
+        enforce_eager=not args.compile,
         max_num_seqs=1,
         enable_diffusion_pipeline_profiler=True,
         stage_init_timeout=1800,

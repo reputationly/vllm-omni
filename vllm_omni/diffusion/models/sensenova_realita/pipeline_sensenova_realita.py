@@ -219,6 +219,22 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             ),
         ]
 
+    def setup_compile(self) -> None:
+        """Compile the custom Realita block loop when the runner is not in eager mode.
+
+        The H3 backbone's usual regional-compile path targets ``MiniMaxH3DiTBlock.forward``,
+        but Realita's streaming loop calls the block projections directly (it must interleave
+        its K/V cache between attention and MLP). Compile the outer transformer call instead.
+        """
+        limit = int(os.environ.get("VLLM_OMNI_REALITA_COMPILE_RECOMPILE_LIMIT", "0") or 0)
+        if limit:
+            # The KVCache holds one dict per block; Dynamo guards on each block's dict
+            # and exhausts its default 8-recompile budget inside the 50-block loop.
+            torch._dynamo.config.recompile_limit = limit
+            torch._dynamo.config.cache_size_limit = limit
+            torch._dynamo.config.accumulated_recompile_limit = max(limit * 16, 256)
+        self.transformer.forward = torch.compile(self.transformer.forward, dynamic=True)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         for prefix, group in groupby(weights, key=lambda item: item[0].partition(".")[0]):
             entries = ((name.partition(".")[2], tensor) for name, tensor in group)
