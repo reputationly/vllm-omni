@@ -24,7 +24,15 @@ class RealitaTransformer(nn.Module):
         super().__init__()
         local_config = copy(od_config)
         local_config.tf_model_config = transformer_config
-        self.backbone = MiniMaxH3DiTModel(local_config, diffusers_weights=True)
+        # On A100 (sm80) vLLM turns a generic online "fp8" config into
+        # weight-only FP8 + BF16 activations via the Marlin kernel, the same
+        # path the Qwen-Image deployment uses.  The H3 backbone already knows
+        # how to build its linears with a QuantizationConfig.
+        self.backbone = MiniMaxH3DiTModel(
+            local_config,
+            quant_config=local_config.quantization_config,
+            diffusers_weights=True,
+        )
         self.hidden_size = int(transformer_config["hidden_size"])
 
     @property
@@ -34,6 +42,10 @@ class RealitaTransformer(nn.Module):
     def load_weights(self, weights):
         loaded = self.backbone.load_weights(weights)
         missing = set(dict(self.backbone.named_parameters())) - set(loaded)
+        # Online vLLM quantization creates per-linear weight_scale parameters;
+        # the loader fills them in process_weights_after_loading() from the
+        # unquantized checkpoint, so they are not expected in ``loaded``.
+        missing = {name for name in missing if not name.endswith("weight_scale")}
         if missing:
             raise ValueError(f"Realita checkpoint did not initialize: {sorted(missing)}")
         self.backbone.post_load_weights()

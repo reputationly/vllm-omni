@@ -1,5 +1,7 @@
 # SenseNova-Realita 单节点编译与 FP8 验证（2026-12-23）
 
+> **更正（2026-12-23）**：本文第二节说 A100 不能跑 FP8 只表示它没有**原生 FP8 Tensor Core**。vLLM 的 online `quantization_config={"method":"fp8"}` 在 A100 上仍会走 **weight-only FP8 (W8A16) + Marlin**；后续已给 Realita 接上并跑通。详见 `/nfs-output/realita_a100_20261222/FP8_WEIGHT_ONLY_REALITA_2026-12-23.md`。
+
 ## 结论
 
 - **DiT torch.compile 目前不能带来单节点提速**。384×384 / 3 段同条件对比：

@@ -40,6 +40,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--output-name", default="output.mp4")
     ap.add_argument("--distributed-executor-backend", default=None, choices=["ray", "mp", "uni"])
     ap.add_argument("--compile", action="store_true", help="let vLLM-Omni torch.compile the Realita transformer loop")
+    ap.add_argument("--quantization-config", default=None, help='JSON, e.g. \'{"method":"fp8"}\'')
     return ap.parse_args()
 
 
@@ -84,6 +85,8 @@ def main() -> None:
 
             if not ray.is_initialized():
                 ray.init(address=os.environ.get("RAY_ADDRESS"), ignore_reinit_error=True)
+    if args.quantization_config:
+        extra_omni_kwargs["quantization_config"] = json.loads(args.quantization_config)
     omni = Omni(
         model=args.model,
         model_class_name="SenseNovaRealitaPipeline",
