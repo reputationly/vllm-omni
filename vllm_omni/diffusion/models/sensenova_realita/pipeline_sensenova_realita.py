@@ -163,12 +163,19 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
         parallel = od_config.parallel_config
-        # Fork: the A100-40G node needs the same 4-way tensor parallel the MiniMax-H3
-        # production profile uses. Ulysses / ring / CFG stay unsupported: the causal
-        # streaming K/V cache is built per rank-local head layout.
-        for name in ("ulysses_degree", "ring_degree", "cfg_parallel_size"):
-            if getattr(parallel, name) != 1:
-                raise ValueError(f"SenseNova-Realita runs on one GPU; received {name}={getattr(parallel, name)}")
+        # Fork: pure Ulysses sequence parallel is supported (it shards the row
+        # sequence inside RealitaTransformer and all-to-all Q/K/V around its
+        # streaming attention). Ring / allgather / CFG stay unsupported.
+        ulysses_degree = int(getattr(parallel, "ulysses_degree", 1) or 1)
+        sequence_parallel_size = int(getattr(parallel, "sequence_parallel_size", 1) or 1)
+        if sequence_parallel_size != ulysses_degree:
+            raise ValueError(
+                "SenseNova-Realita supports pure Ulysses sequence parallel only "
+                f"(sequence_parallel_size={sequence_parallel_size}, ulysses_degree={ulysses_degree})"
+            )
+        for name in ("ring_degree", "allgather_degree", "cfg_parallel_size"):
+            if getattr(parallel, name, 1) != 1:
+                raise ValueError(f"SenseNova-Realita does not support {name}={getattr(parallel, name)}")
         _, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
         self._dit_world = dit_world

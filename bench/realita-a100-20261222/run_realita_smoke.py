@@ -31,6 +31,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--width", type=int, default=1344)
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--text-encoder-tp", type=int, default=4)
+    ap.add_argument("--ulysses-degree", type=int, default=1)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--segments-json", default="segments_3.json")
@@ -65,9 +66,11 @@ def main() -> None:
     parallel = DiffusionParallelConfig(
         tensor_parallel_size=args.tp,
         text_encoder_tp_size=args.text_encoder_tp,
+        ulysses_degree=args.ulysses_degree,
     )
     print(
-        f"[realita-smoke] model={args.model} tp={args.tp} text_encoder_tp={args.text_encoder_tp} "
+        f"[realita-smoke] model={args.model} tp={args.tp} ulysses={args.ulysses_degree} "
+        f"text_encoder_tp={args.text_encoder_tp} "
         f"size={args.width}x{args.height} segments={len(segments)} steps={args.steps}",
         flush=True,
     )
