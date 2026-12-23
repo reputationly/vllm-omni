@@ -607,6 +607,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
     @torch.no_grad()
     def generate(self, prepared: PreparedInput, seed: int, num_steps: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the video [1, 3, T, H, W] in [0, 1] and the decoded stereo audio [1, 2, S]."""
+        t_generate_start = time.perf_counter()
         plan = self._plan(prepared)
         # A previous request may have parked the DiT / video VAE on host to keep
         # the peak under 40 GiB (see the deferred decode below).
@@ -632,6 +633,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             video=condition_video,
         )
         cache.finalize_condition()
+        t_prefill_done = time.perf_counter()
 
         audio_encoder = CausalAudioEncoder(self.codecs.audio_vae, prepared.target_audio)
         # Decode after the denoise loop: the FP32 video VAE is 10.4 GiB per rank
@@ -685,14 +687,17 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                         f"elapsed {time.time() - denoise_start:.1f}s",
                         flush=True,
                     )
+            t_loop_done = time.perf_counter()
 
             # The DiT is idle while the video VAE decodes; park it on host so the
             # decoder only competes with the remaining activations.
+            t_decode_start = time.perf_counter()
             self._move_transformer(torch.device("cpu"))
             self.codecs.vae.to(self.device)
             torch.accelerator.empty_cache()
             video_decoder = self.codecs.create_video_decoder(prepared.geometry, prepared.num_frames)
             audio_decoder = self.codecs.create_audio_decoder(plan.num_audio_latents)
+            t_decode_setup_done = time.perf_counter()
             video: torch.Tensor | None = None
             written = 0
             # The float32 [1,3,T,H,W] video is 26.6 GiB for the full 26-segment
@@ -743,10 +748,12 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                     for frames in video_decoder.push(rows):
                         store(frames)
                 store(video_decoder.finish())
+            t_video_done = time.perf_counter()
             audio_outputs: list[torch.Tensor] = []
             for rows in audio_chunks:
                 audio_outputs.extend(audio.cpu() for _, audio in audio_decoder.push(rows))
             audio_outputs.append(audio_decoder.finish()[1].cpu())
+            t_audio_done = time.perf_counter()
             if frames_file is not None:
                 if written != prepared.num_frames:
                     raise RuntimeError(f"decoded {written} frames into {frames_file}, expected {prepared.num_frames}")
@@ -758,6 +765,17 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                     del frames_mmap
                     frames_mmap = None
                 video = torch.zeros((1, 8, 8, 3), dtype=torch.uint8)
+            if self._dit_rank == 0:
+                t_decode_done = time.perf_counter()
+                print(
+                    f"[realita-timing] prefill {t_prefill_done - t_generate_start:.1f}s "
+                    f"loop {t_loop_done - t_prefill_done:.1f}s "
+                    f"decode {t_decode_done - t_loop_done:.1f}s "
+                    f"(setup {t_decode_setup_done - t_decode_start:.1f}s "
+                    f"video {t_video_done - t_decode_setup_done:.1f}s "
+                    f"audio {t_audio_done - t_video_done:.1f}s)",
+                    flush=True,
+                )
             return video, torch.cat(audio_outputs, dim=-1)
         finally:
             cache.clear()
@@ -769,8 +787,17 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         if req.is_dummy_run():
             return [DiffusionOutput(output=torch.zeros(1, 3, 1, 8, 8))]
         batch, seed, steps = self._request(req)
+        t_forward_start = time.perf_counter()
         prepared = self.preprocess(batch)
+        t_preprocess_done = time.perf_counter()
         video, audio = self.generate(prepared, seed, steps)
+        t_generate_done = time.perf_counter()
+        if self._dit_rank == 0:
+            print(
+                f"[realita-timing] preprocess {t_preprocess_done - t_forward_start:.1f}s "
+                f"generate {t_generate_done - t_preprocess_done:.1f}s",
+                flush=True,
+            )
         if os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE"):
             num_frames = prepared.num_frames
         else:
