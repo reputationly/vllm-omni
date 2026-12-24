@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from vllm_omni.diffusion.model_metadata import reference_images_bind_output_canvas
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras import (
@@ -122,6 +123,7 @@ def test_sensenova_extra_registry_declares_request_and_response_params() -> None
 @pytest.mark.cpu
 def test_sensenova_realita_extra_registry_declares_segments_and_defaults() -> None:
     assert get_extra_body_params("SenseNovaRealitaPipeline") == frozenset({"segments", "source_fps"})
+    assert reference_images_bind_output_canvas("SenseNovaRealitaPipeline") is False
     defaults = get_video_generation_defaults("SenseNovaRealitaPipeline")
     assert defaults is not None
     assert defaults.num_inference_steps == 4

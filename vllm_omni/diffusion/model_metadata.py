@@ -219,6 +219,9 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
         final_output_type="video",
+        # Realita applies its own aspect-safe "match" resize to the reference
+        # image.  Do not let the serving layer stretch that geometry first.
+        reference_images_bind_output_canvas=False,
     ),
     # Joint text/image-to-video-and-audio, same shape as MiniMaxH3Pipeline
     # above (an MP4 with both tracks) — declared "video" for the same reason:

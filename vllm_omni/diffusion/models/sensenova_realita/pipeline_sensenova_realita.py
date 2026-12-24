@@ -182,6 +182,15 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         self.text_encoder_tp_size = int(getattr(parallel, "text_encoder_tp_size", 1) or 1)
         if self.text_encoder_tp_size < 1 or self.text_encoder_tp_size > dit_world:
             raise ValueError(f"text_encoder_tp_size must be in [1, {dit_world}], got {self.text_encoder_tp_size}")
+        if self.text_encoder_tp_size != dit_world:
+            # Every rank runs preprocess() (token ids and reference-image ops), so
+            # the text encoder has to be loaded on every DiT rank.  Supporting a
+            # smaller encoder group needs the H3 input fan-out + hidden broadcast
+            # path, which this streaming pipeline has not implemented.
+            raise ValueError(
+                "SenseNova-Realita requires text_encoder_tp_size == dit_world "
+                f"({dit_world}), got {self.text_encoder_tp_size}"
+            )
         # Qwen3-VL has 64 attention heads and 8 KV heads.
         if 64 % self.text_encoder_tp_size or 8 % self.text_encoder_tp_size:
             raise ValueError(
