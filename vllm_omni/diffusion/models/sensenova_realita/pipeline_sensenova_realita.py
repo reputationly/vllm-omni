@@ -9,8 +9,10 @@ The streaming plan, K/V cache, scheduler, VAE codecs and request schedule follow
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -33,6 +35,7 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportImageInput
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, normalize_video_codec_options
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
@@ -104,6 +107,60 @@ def get_sensenova_realita_post_process_func(od_config: OmniDiffusionConfig) -> C
         }
 
     return post_process_func
+
+
+def _streaming_frames_path(request_id: str) -> str:
+    """Return the per-request memmap path shared by all local DiT ranks.
+
+    The path is derived from the request id so that every rank computes the same
+    name.  Realita's parallel VAE decode writes its assigned windows into this
+    file; the primary rank then encodes the MP4 from the mmap without ever
+    materialising the full float32 video in host memory.
+    """
+    digest = hashlib.sha1(request_id.encode("utf-8")).hexdigest()
+    return os.path.join(tempfile.gettempdir(), f"vllm_omni_realita_{digest}.npy")
+
+
+def _cleanup_streamed_frames(frames_file: str) -> None:
+    """Remove the per-request frames memmap and any parallel-decode tail files."""
+    path = Path(frames_file)
+    for tail in path.parent.glob(f"{path.name}.rank*.tail.pt"):
+        tail.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+
+
+def _encode_streamed_frames(
+    frames_file: str,
+    audio_waveform: np.ndarray,
+    *,
+    fps: float = FPS,
+    audio_sample_rate: int = AUDIO_SAMPLE_RATE,
+    chunk_frames: int = 32,
+    video_codec_options: dict[str, str] | None = None,
+) -> bytes:
+    """Encode the mmap-backed uint8 frames and waveform into MP4 bytes."""
+    frames = np.load(frames_file, mmap_mode="r")
+    if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype != np.uint8:
+        raise ValueError(f"expected uint8 [T,H,W,3] frames, got {frames.shape} {frames.dtype}")
+    if chunk_frames <= 0:
+        raise ValueError("chunk_frames must be positive")
+
+    encoder = ChunkedMP4Encoder(
+        width=int(frames.shape[2]),
+        height=int(frames.shape[1]),
+        fps=fps,
+        audio_waveform=audio_waveform,
+        audio_sample_rate=audio_sample_rate,
+        max_pending=2,
+        video_codec_options=video_codec_options,
+    )
+    try:
+        for start in range(0, int(frames.shape[0]), chunk_frames):
+            encoder.push(np.asarray(frames[start : start + chunk_frames]))
+        return encoder.finish()
+    except BaseException:
+        encoder.abort()
+        raise
 
 
 @dataclass
@@ -352,7 +409,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         global_text = (entry.get("prompt") or "").strip()
         media = entry.get("multi_modal_data") or {}
         image, audio = media.get("image"), media.get("audio")
-        if not global_text or image is None or not isinstance(audio, (str, Path)):
+        if not global_text or image is None or not isinstance(audio, str | Path):
             raise OmniClientError(
                 "SenseNova-Realita RefA2V needs a prompt, multi_modal_data['image'] and an audio file path"
             )
@@ -621,7 +678,14 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         return H3State(video=-video, audio=-audio)
 
     @torch.no_grad()
-    def generate(self, prepared: PreparedInput, seed: int, num_steps: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def generate(
+        self,
+        prepared: PreparedInput,
+        seed: int,
+        num_steps: int,
+        *,
+        output_frames_file: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the video [1, 3, T, H, W] in [0, 1] and the decoded stereo audio [1, 2, S]."""
         t_generate_start = time.perf_counter()
         plan = self._plan(prepared)
@@ -725,7 +789,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             # 251 GiB). When this file is set, rank 0 streams the decoded [T,H,W,3]
             # uint8 frames straight into an .npy memmap and the API result keeps
             # only a tiny placeholder.
-            frames_file = os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE") or None
+            frames_file = output_frames_file or os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE") or None
             frames_mmap = None
 
             def store(frames: torch.Tensor) -> None:
@@ -803,10 +867,18 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         if req.is_dummy_run():
             return [DiffusionOutput(output=torch.zeros(1, 3, 1, 8, 8))]
         batch, seed, steps = self._request(req)
+        extra_args = req.sampling_params.extra_args or {}
+        preencode = bool(extra_args.get("preencode_mp4"))
+        streaming_frames_file = _streaming_frames_path(req.request_id) if preencode else None
         t_forward_start = time.perf_counter()
         prepared = self.preprocess(batch)
         t_preprocess_done = time.perf_counter()
-        video, audio = self.generate(prepared, seed, steps)
+        try:
+            video, audio = self.generate(prepared, seed, steps, output_frames_file=streaming_frames_file)
+        except BaseException:
+            if streaming_frames_file is not None and self._dit_rank == 0:
+                _cleanup_streamed_frames(streaming_frames_file)
+            raise
         t_generate_done = time.perf_counter()
         if self._dit_rank == 0:
             print(
@@ -814,7 +886,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 f"generate {t_generate_done - t_preprocess_done:.1f}s",
                 flush=True,
             )
-        if os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE"):
+        if streaming_frames_file is not None or os.environ.get("VLLM_OMNI_REALITA_FRAMES_FILE"):
             num_frames = prepared.num_frames
         else:
             num_frames = video.shape[0] if video.dtype == torch.uint8 else video.shape[2]
@@ -822,4 +894,31 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         waveform = audio[0, :, :samples].float()
         if waveform.shape[-1] < samples:
             waveform = torch.nn.functional.pad(waveform, (0, samples - waveform.shape[-1]))
-        return [DiffusionOutput(output=(video, waveform.T.contiguous().numpy(), AUDIO_SAMPLE_RATE, FPS))]
+        waveform_np = waveform.T.contiguous().numpy()
+
+        if preencode and self._dit_rank == 0:
+            assert streaming_frames_file is not None
+            try:
+                batch_frames = extra_args.get("preencode_batch_frames")
+                if isinstance(batch_frames, bool) or not isinstance(batch_frames, int) or batch_frames <= 0:
+                    batch_frames = 32
+                mp4_bytes = _encode_streamed_frames(
+                    streaming_frames_file,
+                    waveform_np,
+                    chunk_frames=batch_frames,
+                    video_codec_options=normalize_video_codec_options(extra_args.get("video_codec_options")),
+                )
+            finally:
+                _cleanup_streamed_frames(streaming_frames_file)
+            return [
+                DiffusionOutput(
+                    output={
+                        "video": mp4_bytes,
+                        "audio": waveform_np,
+                        "audio_sample_rate": AUDIO_SAMPLE_RATE,
+                        "fps": FPS,
+                    }
+                )
+            ]
+
+        return [DiffusionOutput(output=(video, waveform_np, AUDIO_SAMPLE_RATE, FPS))]

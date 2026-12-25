@@ -219,6 +219,10 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
         final_output_type="video",
+        # The 26-segment 768p sample's host-side frame array exceeds the node's
+        # RAM once four ranks copy it back.  Worker-side MP4 pre-encoding keeps
+        # the frames in a per-request memmap and returns a small MP4 instead.
+        preencode_mp4_default_fps=24.0,
         # Realita applies its own aspect-safe "match" resize to the reference
         # image.  Do not let the serving layer stretch that geometry first.
         reference_images_bind_output_canvas=False,

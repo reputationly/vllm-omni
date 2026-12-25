@@ -218,8 +218,8 @@ def test_remote_diffusion_stage_enables_borrowed_frames_for_both_video_responses
 
 @pytest.mark.parametrize(
     ("model_class_name", "preencode_flag"),
-    [("WanPipeline", {"preencode_mp4": True}), ("MiniMaxH3Pipeline", {})],
-    ids=["explicit-flag", "model-default"],
+    [("WanPipeline", {"preencode_mp4": True}), ("MiniMaxH3Pipeline", {}), ("SenseNovaRealitaPipeline", {})],
+    ids=["explicit-flag", "model-default", "realita-default"],
 )
 @pytest.mark.parametrize("batch_frames", [0, -1, True, 1.5, "17", None])
 def test_preencode_rejects_invalid_batch_frames_before_generation(batch_frames, model_class_name, preencode_flag):
