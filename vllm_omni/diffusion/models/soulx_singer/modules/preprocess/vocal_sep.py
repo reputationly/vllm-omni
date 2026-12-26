@@ -17,7 +17,7 @@ from vllm.logger import init_logger
 from vllm.multimodal.media.audio import load_audio
 
 from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportsComponentDiscovery
-from vllm_omni.diffusion.offloader.layerwise_backend import LayerWiseOffloadBackend
+from vllm_omni.diffusion.offloader.block_discovery import set_blocks_attr_names
 
 logger = init_logger(__name__)
 
@@ -49,10 +49,20 @@ class MelBandRoformerSeparator(nn.Module, SupportAudioInput, SupportsComponentDi
         cfg = self._load_config(Path(config_path))
         model_cfg = self._normalize_cfg(OmegaConf.to_container(cfg.model, resolve=True))
         self.roformer = ExtModel(**model_cfg)
+        # bs_roformer hard-codes flash-only SDPA on A100 (sm_80). Some newer torch
+        # builds no longer expose a flash kernel there and raise "No available
+        # kernel"; keep flash enabled but allow the math/mem-efficient fallbacks.
+        for module in self.roformer.modules():
+            if module.__class__.__name__ == "Attend":
+                cuda_config = getattr(module, "cuda_config", None)
+                if cuda_config is not None:
+                    module.cuda_config = type(cuda_config)(True, True, True)
         self.config = cfg
         self.sample_rate = int(cfg.audio.sample_rate)
 
-        LayerWiseOffloadBackend.set_blocks_attr_names(self.roformer, ["layers"])
+        # The helper moved out of LayerWiseOffloadBackend after the upstream sync;
+        # call the shared block_discovery function directly.
+        set_blocks_attr_names(self.roformer, ["layers"])
         dtype = torch.float16 if use_half else torch.float32
         self.roformer = self.roformer.to(dtype=dtype)
 

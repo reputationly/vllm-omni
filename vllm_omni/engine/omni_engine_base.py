@@ -93,6 +93,12 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
         audio_task = "speech"
         if isinstance(stage, VllmOmniDiffusionStageConfig):
             model_class = stage.diffusion_config.model_class_name or stage.model_config.model_arch
+            # SoulX-Singer SVS/SVC keep the fork's chat-completions contract
+            # (prompt_audio/target_audio + extra_args). The upstream supported-task
+            # derivation has no declaration for this audio diffusion model, so
+            # enable the shared chat handler explicitly.
+            if model_class in {"SoulXSingerPipeline", "SoulXSingerSVCPipeline"}:
+                tasks.add("generate")
             metadata = get_diffusion_model_metadata(model_class)
             # A custom topology may select a different output, e.g. Cosmos3
             # policy serving uses an action stage instead of the video stage.
