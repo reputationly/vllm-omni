@@ -510,6 +510,11 @@ _DIFFUSION_MODELS = {
         "pipeline_ideogram4",
         "Ideogram4Pipeline",
     ),
+    "Ideogram46Pipeline": (
+        "ideogram46",
+        "pipeline_ideogram46",
+        "Ideogram46Pipeline",
+    ),
     "AnimaPipeline": (
         "anima",
         "pipeline_anima",
@@ -929,6 +934,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_post_process_func",
     "HiDreamO1ImagePipeline": "get_hidream_o1_image_post_process_func",
     "Ideogram4Pipeline": "get_ideogram4_post_process_func",
+    "Ideogram46Pipeline": "get_ideogram46_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",
     "Krea2Pipeline": "get_krea2_post_process_func",
     "Flux3Pipeline": "get_flux3_post_process_func",
